@@ -263,8 +263,9 @@ fn says_memory_ran_out_when_the_script_fills_it() {
 
 #[test]
 fn says_memory_ran_out_when_the_result_cannot_be_read_back() {
+    // Quoting one element fits. Copying the full UTF-16 result to UTF-8 does not.
     let error = evaluate_within(
-        "function main() { globalThis.kept = '中'.repeat(4 << 20); return kept }",
+        "function main() { return Array(256).fill('中'.repeat(24 << 10)) }",
         "{}",
         with_memory(27 * MIB),
     )
