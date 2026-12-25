@@ -140,7 +140,7 @@ fn install_console(ctx: &rquickjs::Ctx<'_>, name: &str) -> rquickjs::Result<()> 
         if lines.replace(lines.get() + 1) >= MAX_CONSOLE_LINES {
             return;
         }
-        let line = super::run::console_line(super::bytecode::string_bytes(&text));
+        let line = super::run::console_line(text.as_bytes());
         match level.as_str() {
             "debug" => tracing::debug!("[profile script] {name}: {line}"),
             "warn" => tracing::warn!("[profile script] {name}: {line}"),
