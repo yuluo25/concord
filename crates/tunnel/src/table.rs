@@ -263,15 +263,7 @@ impl ConnTable {
             return None;
         }
         let reg = self.prepare(record, 0);
-        #[cfg(test)]
-        if let Some(hook) = tests::ON_REGISTER_SINCE_PREPARE.with(std::cell::Cell::take) {
-            hook(self);
-        }
-        if self.closes() != closes {
-            return None;
-        }
-        self.list(reg.tracked());
-        Some(reg)
+        self.list_since(reg.tracked(), Some(closes)).then_some(reg)
     }
 
     /// `initial_upload` is what went out with the handshake, which the record starts
@@ -306,6 +298,10 @@ impl ConnTable {
     }
 
     fn insert_open(&self, tracked: &Arc<Tracked>) {
+        #[cfg(test)]
+        if let Some(hook) = tests::BEFORE_OPEN_INSERT.with(std::cell::Cell::take) {
+            hook(self);
+        }
         self.by_seq
             .insert(tracked.record.seq, tracked.record.clone());
         self.open
@@ -348,12 +344,20 @@ impl ConnTable {
     /// Puts a prepared connection into `connection.list` and announces it, once. One that
     /// already retired is announced as opened and closed.
     pub fn list(&self, tracked: &Arc<Tracked>) {
+        self.list_since(tracked, None);
+    }
+
+    fn list_since(&self, tracked: &Arc<Tracked>, closes: Option<u64>) -> bool {
         let retired = lock(&tracked.retired);
         if tracked.listed.load(Ordering::Relaxed) {
-            return;
+            return true;
         }
         if !*retired {
             self.insert_open(tracked);
+            // A later close sees the entry. An earlier one may have missed it in its scan.
+            if closes.is_some_and(|generation| self.closes() != generation) {
+                return false;
+            }
         }
         self.delivery.push(Note::Request(tracked.record.clone()));
         if *retired {
@@ -363,6 +367,7 @@ impl ConnTable {
         drop(retired);
         tracked.mark_dirty();
         self.hand_over();
+        true
     }
 
     fn remove_open(&self, record: &ConnRecord) {
@@ -624,7 +629,7 @@ mod tests {
     }
 
     thread_local! {
-        pub(super) static ON_REGISTER_SINCE_PREPARE: std::cell::Cell<Option<fn(&ConnTable)>> =
+        pub(super) static BEFORE_OPEN_INSERT: std::cell::Cell<Option<fn(&ConnTable)>> =
             const { std::cell::Cell::new(None) };
     }
 
@@ -1278,6 +1283,22 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn a_close_before_insertion_aborts_the_dial_without_announcing_it() {
+        let sink = Arc::new(Sink::default());
+        let table = ConnTable::new(sink.clone(), crate::test_tasks());
+        let closes = table.closes();
+        let record = record(false);
+        BEFORE_OPEN_INSERT.with(|cell| cell.set(Some(ConnTable::close_all)));
+        let result = table.register_since(record.clone(), closes);
+        assert!(result.is_none());
+        assert!(record.is_closed());
+        assert!(table.open.is_empty());
+        assert!(table.by_seq.is_empty());
+        assert_eq!(sink.requests.load(Ordering::Relaxed), 0);
+        assert!(lock(&sink.closed).is_empty());
+    }
+
+    #[tokio::test]
     async fn dual_index_stays_consistent_across_prepare_list_drop_races_and_failed() {
         let sink = Arc::new(Sink::default());
         let table = ConnTable::new(sink.clone(), crate::test_tasks());
@@ -1331,20 +1352,6 @@ mod tests {
         assert!(table.register_since(record(false), closes).is_none());
         assert!(table.open.is_empty());
         assert!(table.by_seq.is_empty());
-
-        // `close_all` between `register_since`'s first and second checks rejects after `prepare`.
-        let closes = table.closes();
-        let mid_record = record(false);
-        let mid_seq = mid_record.seq;
-        ON_REGISTER_SINCE_PREPARE.with(|cell| cell.set(Some(ConnTable::close_all)));
-        assert!(table.register_since(mid_record.clone(), closes).is_none());
-        assert!(mid_record.is_closed());
-        assert!(table.open.is_empty());
-        assert!(table.by_seq.is_empty());
-        assert!(
-            !lock(&sink.closed).iter().any(|(seq, _, _)| *seq == mid_seq),
-            "unlisted registration dropped on close_all is not announced"
-        );
 
         // `drop` landing after `list` inserts into `by_seq` and `open`, before `is_closed()`.
         let in_list = table.prepare(record(false), 0);
