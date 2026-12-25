@@ -79,6 +79,7 @@ impl Outbound for Held {
 struct Watched {
     inner: DuplexStream,
     seen: Arc<Mutex<Vec<&'static str>>>,
+    reset_on_flush: bool,
 }
 
 impl AsyncRead for Watched {
@@ -105,6 +106,9 @@ impl AsyncWrite for Watched {
     fn poll_flush(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
         let this = self.get_mut();
         lock(&this.seen).push("flush");
+        if this.reset_on_flush {
+            return Poll::Ready(Err(io::ErrorKind::ConnectionReset.into()));
+        }
         Pin::new(&mut this.inner).poll_flush(cx)
     }
 
@@ -143,7 +147,12 @@ struct Flow {
 }
 
 fn answering(fail: Option<io::ErrorKind>) -> Flow {
+    answer_with(fail, false)
+}
+
+fn answer_with(fail: Option<io::ErrorKind>, reset_on_flush: bool) -> Flow {
     let table = ConnTable::new(Arc::new(NullSink), crate::test_tasks());
+    table.start_quality(16.try_into().unwrap());
     let tunnel =
         Tunnel::with_udp_flows(table, LoopbackGuard::new(false), crate::test_tasks(), None);
     let held = Held::arc(fail);
@@ -164,6 +173,7 @@ fn answering(fail: Option<io::ErrorKind>) -> Flow {
     let seen = Arc::new(Mutex::new(Vec::new()));
     let refused = Arc::new(Refused::default());
     let stream = Watched {
+        reset_on_flush,
         inner: far,
         seen: seen.clone(),
     };
@@ -175,6 +185,48 @@ fn answering(fail: Option<io::ErrorKind>) -> Flow {
         seen,
         refused,
     }
+}
+
+#[tokio::test]
+async fn a_client_reset_while_answering_does_not_blame_the_exit() {
+    use crate::quality::Observation;
+    let flow = answer_with(None, true);
+    flow.held.open.notify_one();
+    timeout(WITHIN, flow.refused.done.notified()).await.unwrap();
+    let snapshot = flow.tunnel.inner().table.quality_snapshot().unwrap();
+    assert_eq!(snapshot.events.len(), 2);
+    assert!(matches!(
+        snapshot.events[0].observation,
+        Observation::Attempt { failure: None, .. }
+    ));
+    assert!(matches!(
+        snapshot.events[1].observation,
+        Observation::Aborted {
+            reason: concord_common::EndReason::Local,
+            ..
+        }
+    ));
+}
+
+#[tokio::test]
+async fn local_resource_exhaustion_is_not_an_exit_failure() {
+    use crate::quality::Observation;
+    let flow = answering(Some(io::ErrorKind::OutOfMemory));
+    flow.held.open.notify_one();
+    timeout(WITHIN, flow.refused.done.notified()).await.unwrap();
+    let snapshot = flow.tunnel.inner().table.quality_snapshot().unwrap();
+    assert_eq!(snapshot.events.len(), 2);
+    assert!(matches!(
+        snapshot.events[0].observation,
+        Observation::Attempt {
+            local_exhaustion: true,
+            ..
+        }
+    ));
+    assert!(matches!(
+        snapshot.events[1].observation,
+        Observation::Failed { exit: None, .. }
+    ));
 }
 
 #[tokio::test]

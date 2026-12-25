@@ -46,6 +46,9 @@ mod rematch;
 #[path = "e2e/smart.rs"]
 mod smart;
 
+#[path = "e2e/quality.rs"]
+mod quality;
+
 #[path = "e2e/find_process.rs"]
 mod find_process;
 
@@ -460,11 +463,14 @@ async fn a_flow_still_dialing_when_every_connection_closes_is_closed_as_well() {
     let (release, released) = tokio::sync::oneshot::channel::<()>();
     tokio::spawn(async move {
         let (mut client, _) = gate.accept().await.unwrap();
+        let mut greeting = [0; 3];
+        client.read_exact(&mut greeting).await.unwrap();
         let _ = entered.send(());
         let _ = released.await;
         let mut server = TcpStream::connect((Ipv4Addr::LOCALHOST, upstream))
             .await
             .unwrap();
+        server.write_all(&greeting).await.unwrap();
         let _ = tokio::io::copy_bidirectional(&mut client, &mut server).await;
     });
     let rig = Rig::new();
@@ -473,6 +479,7 @@ async fn a_flow_still_dialing_when_every_connection_closes_is_closed_as_well() {
          rules:\n  - MATCH,up\n"
     );
     rig.apply(&config).await.unwrap();
+    rig.engine.start_quality(32.try_into().unwrap());
     rig.engine.start_listeners().await;
 
     let mut stream = socks_request(rig.mixed, echo).await.unwrap();
@@ -489,6 +496,28 @@ async fn a_flow_still_dialing_when_every_connection_closes_is_closed_as_well() {
         "the flow that was dialing stayed open or was answered: {rest:?}"
     );
     assert_eq!(rig.engine.connection_count(), 0);
+    use concord_engine::quality::Observation;
+    assert!(
+        eventually(|| {
+            let snapshot = rig.engine.quality_snapshot().unwrap();
+            snapshot.active == 0
+                && snapshot.events.iter().any(|event| {
+                    matches!(
+                        event.observation,
+                        Observation::Aborted {
+                            reason: concord_common::EndReason::Core,
+                            ..
+                        }
+                    )
+                })
+        })
+        .await
+    );
+    let snap = rig.engine.quality_snapshot().unwrap();
+    assert!(!snap.events.iter().any(|event| matches!(
+        event.observation,
+        Observation::Failed { .. } | Observation::Established { .. }
+    )));
     rig.engine.shutdown().await;
 }
 

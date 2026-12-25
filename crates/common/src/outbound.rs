@@ -231,6 +231,27 @@ pub struct SockOpts {
     pub tunnel_udp_buffers: bool,
 }
 
+pub trait TcpObserver: Send + Sync {
+    fn connected(
+        &self,
+        socket: &TcpStream,
+        peer: Option<SocketAddr>,
+    ) -> Option<Arc<dyn Send + Sync>>;
+    fn via(&self, info: &OutboundInfo, provider: Option<&str>) -> Option<Arc<dyn TcpObserver>>;
+    fn shared(&self) -> Arc<dyn TcpObserver>;
+}
+
+/// Only the winning address starts observation, even if more than one candidate connected.
+pub trait TcpCandidate: crate::Stream {
+    fn observed(self: Box<Self>, observer: &dyn TcpObserver) -> BoxStream;
+}
+
+impl TcpCandidate for TcpStream {
+    fn observed(self: Box<Self>, observer: &dyn TcpObserver) -> BoxStream {
+        Box::new(crate::OwnedTcp::from(*self).observed(observer))
+    }
+}
+
 /// The one way sockets are created, which is what makes `protect`, interface
 /// binding and fd-pressure checks impossible to skip.
 #[async_trait]
@@ -239,7 +260,11 @@ pub trait SocketFactory: Send + Sync {
 
     /// `connect_tcp` for a caller that keeps only a `Stream`, where `tfo` may also defer the
     /// handshake to the first write.
-    async fn connect_stream(&self, target: SocketAddr, opts: &SockOpts) -> io::Result<BoxStream> {
+    async fn connect_stream(
+        &self,
+        target: SocketAddr,
+        opts: &SockOpts,
+    ) -> io::Result<Box<dyn TcpCandidate>> {
         Ok(Box::new(self.connect_tcp(target, opts).await?))
     }
 
@@ -500,10 +525,12 @@ impl DialEnv {
     }
 }
 
+#[derive(Clone)]
 pub struct DialCx<'a> {
     pub env: &'a DialEnv,
     pub initiator: Initiator,
     pub deadline: Option<Instant>,
+    pub tcp_observer: Option<Arc<dyn TcpObserver>>,
     source: Option<SocketAddr>,
     parent: Option<&'a DialCx<'a>>,
     node: Option<&'a Arc<str>>,
@@ -527,6 +554,7 @@ impl<'a> DialCx<'a> {
             env,
             initiator,
             deadline,
+            tcp_observer: None,
             source: None,
             parent: None,
             node: None,
@@ -629,6 +657,7 @@ impl<'a> DialCx<'a> {
             env: self.env,
             initiator: self.initiator,
             deadline: self.deadline,
+            tcp_observer: self.tcp_observer.clone(),
             source: self.source,
             parent: Some(self),
             node: Some(node),

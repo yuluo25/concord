@@ -40,6 +40,7 @@ pub use concord_group::{
 };
 pub use concord_platform::file_server::ServedDir;
 pub use concord_platform::{CallerScope, HomeDir};
+pub use concord_tunnel::quality;
 pub use engine::ListedProxyProvider;
 pub use engine::is_geox_key;
 pub use engine::{

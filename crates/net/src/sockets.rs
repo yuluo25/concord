@@ -7,6 +7,7 @@ use std::time::Duration;
 
 use async_trait::async_trait;
 use concord_common::addr::unmap_socket;
+use concord_common::outbound::TcpCandidate;
 use concord_common::{
     BoxStream, CoreError, RawSocket, SockOpts, SocketFactory, io_error, ip4p_target,
 };
@@ -306,6 +307,26 @@ fn bind_within_family(socket: &Socket, local: SocketAddr) -> io::Result<()> {
     socket.bind(&local.into())
 }
 
+impl Sockets {
+    async fn connect_to(
+        &self,
+        endpoint: SocketAddr,
+        opts: &SockOpts,
+    ) -> io::Result<Box<dyn TcpCandidate>> {
+        let mut socket = self.open_tcp(endpoint, opts)?;
+        if opts.tfo {
+            match fast_open::start(socket, endpoint, || self.open_tcp(endpoint, opts))? {
+                Start::FastOpen(stream) => return Ok(Box::new(stream)),
+                Start::Connect(plain) => socket = plain,
+            }
+        }
+        let stream = TcpSocket::from_std_stream(socket.into())
+            .connect(endpoint)
+            .await?;
+        Ok(Box::new(stream))
+    }
+}
+
 #[async_trait]
 impl SocketFactory for Sockets {
     fn prepare_foreign(
@@ -327,8 +348,12 @@ impl SocketFactory for Sockets {
             .await
     }
 
-    async fn connect_stream(&self, target: SocketAddr, opts: &SockOpts) -> io::Result<BoxStream> {
-        self.connect_endpoint(self.ip4p(target), opts).await
+    async fn connect_stream(
+        &self,
+        target: SocketAddr,
+        opts: &SockOpts,
+    ) -> io::Result<Box<dyn TcpCandidate>> {
+        self.connect_to(self.ip4p(target), opts).await
     }
 
     async fn connect_endpoint(
@@ -336,17 +361,7 @@ impl SocketFactory for Sockets {
         endpoint: SocketAddr,
         opts: &SockOpts,
     ) -> io::Result<BoxStream> {
-        let mut socket = self.open_tcp(endpoint, opts)?;
-        if opts.tfo {
-            match fast_open::start(socket, endpoint, || self.open_tcp(endpoint, opts))? {
-                Start::FastOpen(stream) => return Ok(Box::new(stream)),
-                Start::Connect(plain) => socket = plain,
-            }
-        }
-        let stream = TcpSocket::from_std_stream(socket.into())
-            .connect(endpoint)
-            .await?;
-        Ok(Box::new(stream))
+        Ok(self.connect_to(endpoint, opts).await?)
     }
 
     fn bind_udp(&self, peer: IpAddr, opts: &SockOpts) -> io::Result<UdpSocket> {

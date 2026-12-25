@@ -1,11 +1,32 @@
 use std::sync::Arc;
 
 use concord_common::ConnRecord;
+use concord_common::sync::lock;
 
 use super::Engine;
 use crate::usage::{UsageBatch, UsageMeasure};
 
 impl Engine {
+    /// `capacity` limits live observations and retained events independently.
+    pub fn start_quality(&self, capacity: std::num::NonZeroUsize) {
+        let Ok(ticket) = self.life_ticket() else {
+            return;
+        };
+        let _guard = lock(&self.quality_control);
+        if self.lifetime.still(ticket).is_ok() {
+            self.table.start_quality(capacity);
+        }
+    }
+
+    pub fn stop_quality(&self) {
+        let _guard = lock(&self.quality_control);
+        self.table.stop_quality();
+    }
+
+    pub fn quality_snapshot(&self) -> Option<crate::quality::Snapshot> {
+        self.table.quality_snapshot()
+    }
+
     pub fn traffic_now(&self, only_proxy: bool) -> (i64, i64) {
         as_signed(self.table.now(only_proxy))
     }

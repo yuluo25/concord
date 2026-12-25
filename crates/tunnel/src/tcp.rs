@@ -12,12 +12,12 @@ use concord_common::stream_buffer::{ReadBufferOptions, StreamBuffer};
 use concord_common::task::until_cancelled;
 use concord_common::waiters::Ticket;
 use concord_common::{
-    Address, Answer, BoxRead, BoxStream, BoxWrite, ConnEnd, ConnStep, EndReason, FlowMeta,
-    InboundInfo, InboundKind, Network, Stream,
+    Address, Answer, BoxRead, BoxStream, BoxWrite, ConnStep, FlowMeta, InboundInfo, InboundKind,
+    Network, Stream,
 };
 use concord_dns::UpstreamLookup;
 use concord_group::{SmartFlow, Touch};
-use concord_net::{Direction, Meter, RelayEnd, RelayOutcome, relay};
+use concord_net::{Meter, relay};
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, ReadBuf};
 use tokio::time::{Instant, timeout_at};
 use tokio_util::future::FutureExt as _;
@@ -35,7 +35,7 @@ use crate::target::{prepare, stream_target};
 #[cfg(test)]
 mod answering_tests;
 mod record;
-pub(crate) use record::{failed_record, new_record, record_of, server_host};
+pub(crate) use record::{FailedDial, end_of, failed_record, new_record, record_of, server_host};
 
 pub(crate) const DIAL_TIMEOUT: Duration = Duration::from_secs(5);
 /// mihomo peeks the client this long after accepting, while it routes and dials.
@@ -89,6 +89,7 @@ pub(crate) async fn handle(
     let Some(registration) = inner.table.register_since(record, closes) else {
         return;
     };
+    let registration = registration.observing(flow.quality);
     let tracked = registration.tracked();
     drop(runtime);
     let tap = tap.map(|tap| smart::classify(tap, &head));
@@ -111,18 +112,6 @@ pub(crate) async fn handle(
         None => relay(local, remote, &TrackedMeter(tracked), &cancel).await,
     };
     tracked.record.set_end(end_of(&outcome));
-}
-
-pub(crate) fn end_of(outcome: &RelayOutcome) -> ConnEnd {
-    match &outcome.end {
-        RelayEnd::Eof => ConnEnd::new(match outcome.first_finished {
-            Some(Direction::Upload) => EndReason::Local,
-            Some(Direction::Download) => EndReason::Remote,
-            None => EndReason::Finished,
-        }),
-        RelayEnd::Cancelled => ConnEnd::new(EndReason::Core),
-        RelayEnd::Error(err) | RelayEnd::SecondFailed(err) => ConnEnd::of_error(err),
-    }
 }
 
 struct SetUp {
@@ -209,6 +198,9 @@ async fn set_up(
     let dialed = match dialed {
         Ok(dialed) => dialed,
         Err(FailedDial { error, decision }) => {
+            if let Some(quality) = &flow.quality {
+                quality.failed(&error);
+            }
             if let Some(decision) = decision {
                 inner
                     .table
@@ -285,43 +277,17 @@ async fn read_first_bytes(stream: &mut BoxStream, head: &mut Vec<u8>, until: Ins
     }
 }
 
-pub(crate) struct FailedDial {
-    pub error: io::Error,
-    /// Absent when no route was found.
-    pub decision: Option<Box<Decision>>,
-}
-
-impl FailedDial {
-    pub(crate) fn logged(flow: &FlowState, decision: Decision, error: io::Error) -> Self {
-        tracing::warn!(
-            "[{}] dial {} {} --> {} error: {error}",
-            flow.network_name(),
-            decision.dial_label(),
-            flow.source_detail(),
-            flow.remote_text()
-        );
-        FailedDial {
-            error,
-            decision: Some(Box::new(decision)),
-        }
-    }
-}
-
-impl From<io::Error> for FailedDial {
-    fn from(error: io::Error) -> Self {
-        FailedDial {
-            error,
-            decision: None,
-        }
-    }
-}
-
 pub(crate) async fn dial_traced(
     inner: &Arc<Inner>,
     runtime: &Arc<Runtime>,
     flow: &mut FlowState,
     live: &LiveOptions,
 ) -> Result<Dialed, FailedDial> {
+    flow.quality =
+        inner
+            .table
+            .quality
+            .flow(runtime, &flow.meta.inbound, crate::quality::Source::User);
     let decision = route_traced(runtime, flow, live).await?;
     dial_decided(inner, runtime, flow, decision).await
 }
@@ -406,10 +372,18 @@ pub(crate) async fn dial_once(
     dst: &Address,
     deadline: Instant,
 ) -> io::Result<BoxStream> {
+    let started = crate::quality::start_attempt(&mut flow.quality, decision);
     let attempt = async {
         let prepared = prepare(runtime, flow, decision, dst.clone()).await?;
         let reached = OnceLock::new();
         let mut cx = prepared.dial_cx(flow, decision, deadline)?;
+        if let Some(quality) = &flow.quality {
+            cx.tcp_observer = quality.observer(
+                decision.leaf.info(),
+                decision.provider_chain.first().map(AsRef::as_ref),
+                &runtime.platform,
+            );
+        }
         cx.reached = Some(&reached);
         let stream = decision.leaf.connect(&cx, prepared.dst()).await?;
         if decision.leaf.info().kind.is_direct() {
@@ -417,10 +391,14 @@ pub(crate) async fn dial_once(
         }
         Ok(stream)
     };
-    match timeout_at(deadline, attempt).await {
+    let result = match timeout_at(deadline, attempt).await {
         Ok(result) => result,
         Err(_) => Err(io::Error::from(io::ErrorKind::TimedOut)),
+    };
+    if let (Some(quality), Some(started)) = (&flow.quality, started) {
+        quality.attempted(decision, started, result.as_ref().err());
     }
+    result
 }
 
 pub(crate) fn inner_flow(dst: &Address, network: Network, proxy: Option<&str>) -> FlowState {

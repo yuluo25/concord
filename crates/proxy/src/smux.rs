@@ -40,7 +40,7 @@ impl Outbound for Muxed {
     }
 
     async fn connect(&self, cx: &DialCx<'_>, dst: &Address) -> io::Result<BoxStream> {
-        let scope = DialScope::from_cx(cx);
+        let scope = DialScope::from_cx(cx).for_pool();
         let stream = self.client.connect_tcp(dst, &scope).await?;
         Ok(Box::new(Kick::new(stream)))
     }
@@ -53,7 +53,7 @@ impl Outbound for Muxed {
         if self.only_tcp {
             return self.inner.associate(cx, hint).await;
         }
-        let scope = DialScope::from_cx(cx);
+        let scope = DialScope::from_cx(cx).for_pool();
         let stream = self.client.listen_packet(Some(hint), &scope).await?;
         Ok(Arc::new(StreamSession::new(
             stream,

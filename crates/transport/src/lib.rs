@@ -77,6 +77,7 @@ tokio::task_local! {
 pub struct DialScope {
     pub env: Option<Arc<DialEnv>>,
     pub barred: Option<Arc<str>>,
+    tcp_observer: Option<Arc<dyn concord_common::outbound::TcpObserver>>,
 }
 
 impl DialScope {
@@ -84,11 +85,17 @@ impl DialScope {
         Self {
             env: Some(Arc::new(cx.env.clone())),
             barred: cx.barred().map(Arc::from),
+            tcp_observer: cx.tcp_observer.clone(),
         }
     }
 
     pub fn is_barred(&self) -> bool {
         self.barred.is_some()
+    }
+
+    pub fn for_pool(mut self) -> Self {
+        self.tcp_observer = self.tcp_observer.as_ref().map(|observer| observer.shared());
+        self
     }
 
     /// The context a pooled client's dial closure dials under: the environment of the flow that
@@ -98,7 +105,8 @@ impl DialScope {
             .env
             .as_deref()
             .ok_or_else(|| io::Error::other("pooled dial without an environment"))?;
-        let cx = DialCx::new(env, Initiator::Proxy, None);
+        let mut cx = DialCx::new(env, Initiator::Proxy, None);
+        cx.tcp_observer.clone_from(&self.tcp_observer);
         Ok(match self.barred.as_deref() {
             Some(node) => cx.barring(node),
             None => cx,

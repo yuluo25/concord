@@ -192,8 +192,8 @@ async fn a_barred_dial_through_the_stack_never_joins_the_warm_connection() {
         .await
         .unwrap();
     let barred = crate::DialScope {
-        env: None,
         barred: Some("TAILSCALE".into()),
+        ..Default::default()
     };
     let (near, _far) = duplex(64);
     let _conn = stack

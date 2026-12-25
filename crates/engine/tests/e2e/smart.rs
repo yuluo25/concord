@@ -97,6 +97,9 @@ fn carried(seen: &Mutex<Vec<String>>, target: SocketAddr) -> usize {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_smart_group_redials_its_next_member_when_the_first_refuses() {
+    use concord_common::FailureKind;
+    use concord_engine::quality::Observation;
+
     let echo = tcp_echo().await;
     let (up, seen) = upstream_socks().await;
     let rig = Rig::new();
@@ -107,12 +110,72 @@ async fn a_smart_group_redials_its_next_member_when_the_first_refuses() {
         smart_group("dead, up")
     );
     rig.apply(&config).await.unwrap();
+    rig.engine.start_quality(32.try_into().unwrap());
     rig.engine.start_listeners().await;
     let mut stream = socks_connect(rig.mixed, echo).await.unwrap();
     round_trip(&mut stream).await;
     assert_eq!(carried(&seen, echo), 1);
     assert!(eventually(|| rig.engine.connection_count() == 1).await);
     assert_eq!(chain_of(&rig), vec!["up", "s"]);
+    let snapshot = rig.engine.quality_snapshot().unwrap();
+    let mut attempts = Vec::new();
+    let mut established = Vec::new();
+    for event in &snapshot.events {
+        match event.observation {
+            Observation::Attempt {
+                flow,
+                number,
+                exit,
+                failure,
+                ..
+            } => attempts.push((flow, number, exit, failure)),
+            Observation::Established { flow, exit, .. } => established.push((flow, exit)),
+            Observation::Failed { .. } => panic!("the request succeeded after retry"),
+            _ => {}
+        }
+    }
+    assert_eq!(attempts.len(), 2, "{snapshot:?}");
+    let (flow, _, first, _) = attempts[0];
+    let winner = attempts[1].2;
+    assert_ne!(first, winner);
+    assert_eq!(attempts[0], (flow, 1, first, Some(FailureKind::Refused)));
+    assert_eq!(attempts[1], (flow, 2, winner, None));
+    assert_eq!(established, [(flow, winner)]);
+    assert!(
+        snapshot
+            .events
+            .iter()
+            .any(|event| matches!(event.observation,
+        Observation::Tcp {owner: Some((id, 2)), entry, ..} if id == flow && entry == winner))
+    );
+    rig.engine.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_local_retry_does_not_cancel_the_already_failed_attempt() {
+    use concord_common::FailureKind;
+    use concord_engine::quality::Observation;
+
+    let rig = Rig::new();
+    let config = format!(
+        "proxies:\n{}{}",
+        socks("dead", closed_port()),
+        smart_group("dead, REJECT")
+    );
+    rig.apply(&config).await.unwrap();
+    rig.engine.start_quality(32.try_into().unwrap());
+    rig.engine.start_listeners().await;
+    assert!(refused(rig.mixed, tcp_echo().await).await);
+    let snapshot = rig.engine.quality_snapshot().unwrap();
+    assert_eq!(snapshot.events.len(), 1, "{snapshot:?}");
+    assert!(matches!(
+        snapshot.events[0].observation,
+        Observation::Attempt {
+            number: 1,
+            failure: Some(FailureKind::Refused),
+            ..
+        }
+    ));
     rig.engine.shutdown().await;
 }
 

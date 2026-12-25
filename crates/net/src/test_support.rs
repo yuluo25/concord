@@ -12,6 +12,7 @@ use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::time::Duration;
 
 use async_trait::async_trait;
+use concord_common::outbound::TcpObserver;
 use concord_common::sync::lock;
 use concord_common::{
     Address, BoxStream, DialCx, DialEnv, HostResolver, Initiator, IpVersion, LookupIps, NodeDialer,
@@ -20,6 +21,31 @@ use concord_common::{
 use concord_common::{FlowKey, ProcessInfo};
 use concord_platform::{InterfaceInfo, Platform, Protection, SocketIdentity};
 use tokio::net::{TcpListener, TcpStream, UdpSocket};
+
+#[derive(Default)]
+pub struct Observed {
+    pub peers: Mutex<Vec<Option<SocketAddr>>>,
+    pub ticket: Arc<()>,
+}
+
+impl TcpObserver for Observed {
+    fn connected(&self, _: &TcpStream, peer: Option<SocketAddr>) -> Option<Arc<dyn Send + Sync>> {
+        lock(&self.peers).push(peer);
+        Some(self.ticket.clone())
+    }
+
+    fn via(
+        &self,
+        _: &concord_common::OutboundInfo,
+        _: Option<&str>,
+    ) -> Option<Arc<dyn TcpObserver>> {
+        unreachable!()
+    }
+
+    fn shared(&self) -> Arc<dyn TcpObserver> {
+        unreachable!()
+    }
+}
 
 #[derive(Default)]
 pub struct FakePlatform {

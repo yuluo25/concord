@@ -14,7 +14,7 @@ use tokio_util::sync::CancellationToken;
 
 use crate::usage::{UsageBytes, UsageKey, UsageLedger};
 
-const REPORT_INTERVAL: Duration = Duration::from_secs(1);
+pub(crate) const REPORT_INTERVAL: Duration = Duration::from_secs(1);
 const RATE_WINDOW: Duration = Duration::from_secs(1);
 /// Closed connections' ids by number, for reading their MITM exchanges. Each captured exchange
 /// is filed under one connection, so a capture of `capacity` entries refers to at most that many.
@@ -156,9 +156,18 @@ impl Drop for Tracked {
 /// way it ends, so a connection cannot leak out of `connection.list`.
 pub struct Registration {
     tracked: Arc<Tracked>,
+    quality: Option<Arc<crate::quality::Flow>>,
 }
 
 impl Registration {
+    pub(crate) fn observing(mut self, quality: Option<Arc<crate::quality::Flow>>) -> Self {
+        if let Some(flow) = quality {
+            flow.established();
+            self.quality = Some(flow);
+        }
+        self
+    }
+
     pub fn tracked(&self) -> &Arc<Tracked> {
         &self.tracked
     }
@@ -168,7 +177,14 @@ impl Drop for Registration {
     fn drop(&mut self) {
         let table = &self.tracked.table;
         table.usage.leave(&self.tracked.record);
-        self.tracked.record.settle_end();
+        let end = self.tracked.record.settle_end();
+        if let Some(flow) = &self.quality {
+            flow.ended(if self.tracked.record.cancel.is_cancelled() {
+                EndReason::Core
+            } else {
+                end.reason
+            });
+        }
         self.tracked.record.close();
         table.retire(&self.tracked);
         // A destructor may deliver events while its caller's panic is still unwinding.
@@ -185,6 +201,7 @@ impl Drop for Registration {
 
 /// Every connection of the process and its traffic. It outlives configs.
 pub struct ConnTable {
+    pub(crate) quality: crate::quality::Monitor,
     open: DashMap<String, Arc<ConnRecord>>,
     /// Active connections indexed by `seq`; `open` is the source of truth—every entry in `open`
     /// lives here, so inserts write `by_seq` first and removes clear `open` first.
@@ -207,6 +224,7 @@ pub struct ConnTable {
 impl ConnTable {
     pub fn new(events: Arc<dyn EventSink>, tasks: Tasks) -> Arc<Self> {
         Arc::new(ConnTable {
+            quality: crate::quality::Monitor::default(),
             open: DashMap::new(),
             by_seq: DashMap::new(),
             all: Totals::default(),
@@ -278,6 +296,7 @@ impl ConnTable {
         }
         self.usage.enter(&record);
         Registration {
+            quality: None,
             tracked: Arc::new(Tracked {
                 record,
                 listed: AtomicBool::new(false),

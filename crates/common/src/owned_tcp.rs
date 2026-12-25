@@ -25,6 +25,16 @@ impl OwnedTcp {
         &self.stream
     }
 
+    pub fn observed(mut self, observer: &dyn crate::outbound::TcpObserver) -> Self {
+        if let Some(ticket) = observer.connected(&self.stream, self.stream.peer_addr().ok()) {
+            self.guard = Some(match self.guard.take() {
+                Some(existing) => Arc::new((existing, ticket)),
+                None => ticket,
+            });
+        }
+        self
+    }
+
     /// A duplicate may close before the original during a concurrent reset.
     pub fn share_guard(&self, stream: TcpStream) -> Self {
         Self::new(stream, self.guard.clone())

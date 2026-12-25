@@ -58,10 +58,19 @@ async fn mitm_rewrites_plain_http_on_the_way_through() {
         )
     );
     rig.apply(&config).await.unwrap();
+    rig.engine.start_quality(32.try_into().unwrap());
     rig.engine.start_listeners().await;
 
     let body = http_through(rig.mixed, server, "mitm.test", "/kept").await;
     assert!(body.ends_with("from the server"), "{body}");
+    let snapshot = rig.engine.quality_snapshot().unwrap();
+    let summaries = snapshot.summaries();
+    assert_eq!(summaries.len(), 1, "{snapshot:?}");
+    assert_eq!(
+        summaries[0].source,
+        concord_engine::quality::Source::SharedOrMixed
+    );
+    assert!(!format!("{snapshot:?}").contains("mitm.test"));
 
     let body = http_through(rig.mixed, server, "mitm.test", "/before").await;
     assert!(body.starts_with("HTTP/1.1 302"), "{body}");
@@ -120,8 +129,10 @@ async fn mitm_leaves_the_hosts_own_requests_alone() {
     let own = "Proxy-Authorization: Basic ZmxjbGFzaDpzM2NyZXQ=\r\n";
     let other = "Proxy-Authorization: Basic ZmxjbGFzaDpndWVzcw==\r\n";
 
+    rig.engine.start_quality(32.try_into().unwrap());
     let body = http_proxy(rig.mixed, server, "/kept", own).await;
     assert!(body.ends_with("from the server"), "{body}");
+    assert!(rig.engine.quality_snapshot().unwrap().events.is_empty());
     for auth in ["", other] {
         let body = http_proxy(rig.mixed, server, "/kept", auth).await;
         assert!(!body.contains("from the server"), "{auth:?}: {body}");

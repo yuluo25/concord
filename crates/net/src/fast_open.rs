@@ -2,9 +2,11 @@ use std::io::{self, IoSlice};
 use std::mem::MaybeUninit;
 use std::net::SocketAddr;
 use std::pin::Pin;
+use std::sync::Arc;
 use std::task::{Context, Poll, ready};
 
-use concord_common::{BoxRead, BoxStream, BoxWrite, OwnedTcp, Stream, stream_policy};
+use concord_common::outbound::{TcpCandidate, TcpObserver};
+use concord_common::{BoxRead, BoxStream, BoxWrite, Guarded, OwnedTcp, Stream, stream_policy};
 use concord_platform::preconnect;
 use socket2::{SockRef, Socket};
 use tokio::io::{AsyncRead, AsyncWrite, Interest, ReadBuf};
@@ -19,6 +21,7 @@ pub(crate) struct FastOpenStream {
     stream: TcpStream,
     opening: Opening,
     target: SocketAddr,
+    ticket: Option<Arc<dyn Send + Sync>>,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -151,6 +154,7 @@ impl FastOpenStream {
             stream,
             opening: Opening::Unsent,
             target,
+            ticket: None,
         }
     }
 
@@ -216,6 +220,13 @@ impl AsyncWrite for FastOpenStream {
     }
 }
 
+impl TcpCandidate for FastOpenStream {
+    fn observed(mut self: Box<Self>, observer: &dyn TcpObserver) -> BoxStream {
+        self.ticket = observer.connected(&self.stream, Some(self.target));
+        self
+    }
+}
+
 impl Stream for FastOpenStream {
     stream_policy!(stream;
         forward: read_requirements, write_requirements, poll_read_buffer;
@@ -228,7 +239,7 @@ impl Stream for FastOpenStream {
 
     fn into_tcp(self: Box<Self>) -> Result<OwnedTcp, BoxStream> {
         if self.is_open() {
-            return Ok(self.stream.into());
+            return Ok(OwnedTcp::new(self.stream, self.ticket));
         }
         Err(self)
     }
@@ -253,7 +264,13 @@ impl Stream for FastOpenStream {
                 opening,
             })
         };
-        (Box::new(read), write)
+        match self.ticket {
+            Some(ticket) => (
+                Box::new(Guarded::new(read, ticket.clone())),
+                Box::new(Guarded::new(write, ticket)),
+            ),
+            None => (Box::new(read), write),
+        }
     }
 }
 
@@ -337,6 +354,31 @@ mod tests {
             .connect_stream(addr, &opts)
             .await
             .unwrap()
+    }
+
+    #[tokio::test]
+    async fn a_deferred_winner_keeps_one_ticket_across_the_handshake_and_split() {
+        let (listener, addr) = loopback_listener().await;
+        let observer = crate::test_support::Observed::default();
+        let sockets = Sockets::new(Arc::new(FakePlatform::default()));
+        let opts = SockOpts {
+            tfo: true,
+            ..SockOpts::default()
+        };
+        within(async {
+            let candidate = sockets.connect_stream(addr, &opts).await.unwrap();
+            let stream = candidate.observed(&observer);
+            assert_eq!(*concord_common::sync::lock(&observer.peers), [Some(addr)]);
+            let (read, mut write) = stream.into_split();
+            write.write_all(b"x").await.unwrap();
+            let (mut peer, _) = listener.accept().await.unwrap();
+            assert_eq!(peer.read_u8().await.unwrap(), b'x');
+            drop(write);
+            assert_eq!(Arc::strong_count(&observer.ticket), 2);
+            drop(read);
+            assert_eq!(Arc::strong_count(&observer.ticket), 1);
+        })
+        .await;
     }
 
     #[tokio::test]

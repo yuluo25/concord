@@ -37,6 +37,7 @@ use crate::upstream::TunnelUpstream;
 
 /// The routing program and services for one applied config.
 pub struct Runtime {
+    pub(crate) quality_id: std::sync::OnceLock<u64>,
     pub program: RouteProgram,
     pub outbounds: Arc<Outbounds>,
     pub dns: Arc<Resolver>,
@@ -83,6 +84,7 @@ impl Runtime {
         parts.upstreams.seat(seated);
         let mesh = parts.outbounds.env().mesh.clone();
         Runtime {
+            quality_id: Default::default(),
             program: parts.program,
             outbounds: parts.outbounds,
             inner_dns: parts.dns.unscripted(),

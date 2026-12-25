@@ -2,10 +2,54 @@ use std::io;
 use std::net::IpAddr;
 use std::sync::Arc;
 
-use concord_common::{BoxStream, ConnFailure, ConnMeta, ConnRecord};
+use concord_common::{BoxStream, ConnEnd, ConnFailure, ConnMeta, ConnRecord, EndReason};
+use concord_net::{Direction, RelayEnd, RelayOutcome};
 
 use crate::flow::FlowState;
 use crate::route::Decision;
+
+pub(crate) fn end_of(outcome: &RelayOutcome) -> ConnEnd {
+    match &outcome.end {
+        RelayEnd::Eof => ConnEnd::new(match outcome.first_finished {
+            Some(Direction::Upload) => EndReason::Local,
+            Some(Direction::Download) => EndReason::Remote,
+            None => EndReason::Finished,
+        }),
+        RelayEnd::Cancelled => ConnEnd::new(EndReason::Core),
+        RelayEnd::Error(err) | RelayEnd::SecondFailed(err) => ConnEnd::of_error(err),
+    }
+}
+
+pub(crate) struct FailedDial {
+    pub error: io::Error,
+    /// Absent when no route was found.
+    pub decision: Option<Box<Decision>>,
+}
+
+impl FailedDial {
+    pub(crate) fn logged(flow: &FlowState, decision: Decision, error: io::Error) -> Self {
+        tracing::warn!(
+            "[{}] dial {} {} --> {} error: {error}",
+            flow.network_name(),
+            decision.dial_label(),
+            flow.source_detail(),
+            flow.remote_text()
+        );
+        FailedDial {
+            error,
+            decision: Some(Box::new(decision)),
+        }
+    }
+}
+
+impl From<io::Error> for FailedDial {
+    fn from(error: io::Error) -> Self {
+        FailedDial {
+            error,
+            decision: None,
+        }
+    }
+}
 
 pub(crate) fn record_of(
     flow: &FlowState,

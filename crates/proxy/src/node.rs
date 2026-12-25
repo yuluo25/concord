@@ -116,7 +116,9 @@ impl Egress {
         let Some(via) = self.via_to(cx, &peer) else {
             return Ok(None);
         };
-        let inner = cx.enter(&self.name)?;
+        let mut inner = cx.enter(&self.name)?;
+        // A UDP carrier can open a TCP control socket that never carries the user's stream.
+        inner.tcp_observer = None;
         inner.admits(via)?;
         let session = cx.env.nodes.associate_via(via, &inner, &peer).await?;
         Ok(Some(session))
@@ -142,7 +144,8 @@ impl Egress {
             inner.admits(via)?;
             return cx.env.nodes.dial_via(via, &inner, server).await;
         }
-        let proxy_cx = DialCx::new(cx.env, Initiator::Proxy, cx.deadline);
+        let mut proxy_cx = DialCx::new(cx.env, Initiator::Proxy, cx.deadline);
+        proxy_cx.tcp_observer.clone_from(&cx.tcp_observer);
         let stream = dial_stream(&proxy_cx, server, self.version, &self.sock_opts(cx.env)).await?;
         cx.mark(ConnStep::Connected);
         Ok(stream)
@@ -248,7 +251,10 @@ impl Link {
                     concord_common::CoreError::DialerLoop(self.egress.name().to_string()).into(),
                 );
             }
-            return self.stack.apply_owned(&self.transport_host, &scope).await;
+            return self
+                .stack
+                .apply_owned(&self.transport_host, &scope.for_pool())
+                .await;
         }
         let dial = || self.egress.dial(cx, &self.server);
         let secured: BoxStream = match &self.tls {

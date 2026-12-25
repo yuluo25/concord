@@ -2,6 +2,7 @@
 
 How a host runs Concord and talks to it. The methods and types are in `schema/api.json`; the behaviour a host relies on
 beyond the signatures, and the test that holds each item, is in `behaviour-checklist.md`.
+The Rust-only [TCP observation API](quality.md) is available to in-process test tools.
 
 ## As A Process (Desktop)
 

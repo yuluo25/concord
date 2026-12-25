@@ -63,9 +63,16 @@ impl Outbound for Direct {
             cx.reach(peer.ip());
         }
         cx.mark(ConnStep::Connected);
-        Ok(match &self.loopback {
+        let stream: BoxStream = match &self.loopback {
             Some(guard) => Box::new(guard.track_tcp(stream)),
             None => Box::new(stream),
+        };
+        let Some(observer) = &cx.tcp_observer else {
+            return Ok(stream);
+        };
+        Ok(match stream.into_tcp() {
+            Ok(tcp) => Box::new(tcp.observed(observer.as_ref())),
+            Err(other) => other,
         })
     }
 

@@ -233,14 +233,18 @@ pub async fn dial_stream(
     opts: &SockOpts,
 ) -> io::Result<BoxStream> {
     let sockets = &cx.env.sockets;
-    until_deadline(
+    let winner = until_deadline(
         cx,
         target,
         dial_each(cx, target, version, |addr| {
             sockets.connect_stream(addr, opts)
         }),
     )
-    .await
+    .await?;
+    Ok(match &cx.tcp_observer {
+        Some(observer) => winner.observed(observer.as_ref()),
+        None => winner,
+    })
 }
 
 async fn until_deadline<T>(
@@ -390,6 +394,26 @@ mod tests {
         assert!(is_from(&stream, &far));
         assert_eq!(started.elapsed(), MS(30));
         assert_eq!(lock(&sockets.attempts).len(), 3);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn only_the_winning_dual_stack_candidate_acquires_a_ticket() {
+        let sockets = Arc::new(ScriptedSockets::new());
+        let slow = sockets.succeed("203.0.113.1", MS(300));
+        let fast = sockets.succeed("2001:db8::1", MS(20));
+        let env = scripted_env(&sockets, &["203.0.113.1"], &["2001:db8::1"], true);
+        let observer = Arc::new(crate::test_support::Observed::default());
+        let mut cx = DialCx::new(&env, Initiator::Proxy, None);
+        cx.tcp_observer = Some(observer.clone());
+        let stream = dial_stream(&cx, &domain(443), IpVersion::Dual, &SockOpts::default())
+            .await
+            .unwrap();
+        assert_eq!(lock(&sockets.attempts).len(), 2);
+        assert_ne!(slow.local_addr().unwrap(), fast.local_addr().unwrap());
+        assert_eq!(*lock(&observer.peers), [fast.local_addr().ok()]);
+        assert_eq!(Arc::strong_count(&observer.ticket), 2);
+        drop(stream);
+        assert_eq!(Arc::strong_count(&observer.ticket), 1);
     }
 
     #[tokio::test(start_paused = true)]

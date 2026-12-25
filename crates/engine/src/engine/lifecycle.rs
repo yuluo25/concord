@@ -74,6 +74,7 @@ impl Engine {
         match self.pressure.seal() {
             None => {}
             Some(Claim::Ours(teardown)) => {
+                self.stop_quality();
                 let engine = Arc::clone(self);
                 let task = self
                     .own

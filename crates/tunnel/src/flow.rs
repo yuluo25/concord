@@ -42,6 +42,7 @@ impl MeshUse {
 /// mihomo's `Metadata`: what a flow has learned about where it is going.
 #[derive(Clone, Debug)]
 pub(crate) struct FlowState {
+    pub quality: Option<Arc<crate::quality::Flow>>,
     pub meta: FlowMeta,
     pub host: Option<Host>,
     pub dst_ip: Option<IpAddr>,
@@ -122,6 +123,7 @@ impl FlowState {
         let special_proxy = special.and_then(|special| special.proxy.clone());
         let special_rules = special.and_then(|special| special.rules.clone());
         FlowState {
+            quality: None,
             meta,
             host,
             dst_ip,

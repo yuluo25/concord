@@ -216,6 +216,7 @@ pub struct Engine {
     route: Arc<RouteCounters>,
     pub(crate) shared: Shared,
     pub(crate) table: Arc<ConnTable>,
+    quality_control: StdMutex<()>,
     listeners: Listeners,
     /// `configMu`: one apply or update at a time, with what is in force.
     pub(crate) state: Arc<AsyncMutex<Option<Applied>>>,
@@ -384,6 +385,7 @@ impl Engine {
             route,
             shared,
             table: table.clone(),
+            quality_control: StdMutex::default(),
             listeners: Listeners::native(),
             state: Arc::new(AsyncMutex::new(None)),
             accepted: Arc::new(AsyncMutex::new(None)),
@@ -617,6 +619,7 @@ impl Engine {
     /// A DNS connection opened over the network the device left may stay open and never answer,
     /// so the upstream connections go with the cached answers.
     pub fn network_changed(&self) {
+        self.table.quality_network_changed();
         self.shared.platform.network_changed();
         self.reset_resolver_connections();
         self.clear_dns_cache();

@@ -151,7 +151,7 @@ pub(crate) fn dummy_flow(dst: Address, network: Network) -> FlowMeta {
     }
 }
 
-type Dialed = (Arc<dyn Outbound>, Box<[Arc<str>]>, bool);
+type Dialed = (Arc<dyn Outbound>, Chain, Chain, bool);
 
 impl Outbounds {
     pub fn env(&self) -> Arc<DialEnv> {
@@ -670,18 +670,22 @@ impl Outbounds {
         let flow = dummy_flow(dst.clone(), network);
         match self.resolve(name, &flow, dst.domain(), Touch::Yes) {
             Resolved::Route {
-                leaf, chain, udp, ..
+                leaf,
+                chain,
+                provider_chain,
+                udp,
+                ..
             } => {
                 let leaf_name = leaf.info().name.clone();
                 if let Err(err) = cx.enter(&leaf_name) {
                     self.report_if_loop(&err);
                     return Err(err);
                 }
-                Ok((leaf, chain, udp))
+                Ok((leaf, chain, provider_chain, udp))
             }
             Resolved::Rematch(leaf) => {
                 let chain = vec![leaf.info().name.clone()].into();
-                Ok((leaf, chain, true))
+                Ok((leaf, chain, Box::default(), true))
             }
             Resolved::Pass | Resolved::PassRule => {
                 Err(io::Error::other(GroupError::CannotDial(name.to_owned())))
@@ -701,9 +705,17 @@ impl Outbounds {
 #[async_trait]
 impl NodeDialer for Outbounds {
     async fn dial_via(&self, name: &str, cx: &DialCx<'_>, dst: &Address) -> io::Result<BoxStream> {
-        let (leaf, chain, _) = self.dial_target(name, cx, dst, Network::Tcp)?;
+        let (leaf, chain, providers, _) = self.dial_target(name, cx, dst, Network::Tcp)?;
         self.tell_carrier(cx, leaf.as_ref());
         let kind = leaf.info().kind;
+        let mut via;
+        let cx = if let Some(observer) = &cx.tcp_observer {
+            via = cx.clone();
+            via.tcp_observer = observer.via(leaf.info(), providers.first().map(AsRef::as_ref));
+            &via
+        } else {
+            cx
+        };
         match leaf.connect(cx, dst).await {
             Ok(stream) => Ok(self.watch_first_write(&chain, kind, stream)),
             Err(err) => {
@@ -720,7 +732,7 @@ impl NodeDialer for Outbounds {
         cx: &DialCx<'_>,
         hint: &Address,
     ) -> io::Result<Arc<dyn PacketSession>> {
-        let (leaf, chain, udp) = self.dial_target(name, cx, hint, Network::Udp)?;
+        let (leaf, chain, _, udp) = self.dial_target(name, cx, hint, Network::Udp)?;
         if !udp {
             return Err(CoreError::UdpUnsupported(name.to_string()).into());
         }

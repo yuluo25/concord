@@ -117,7 +117,18 @@ impl RoutePlan for Plan {
         let inner = inner
             .upgrade()
             .ok_or_else(|| io_error("the tunnel is gone"))?;
-        let (remote, decision, _) = dial_decided(&inner, &runtime, &mut flow, decision).await?;
+        flow.quality = inner.table.quality.flow(
+            &runtime,
+            &flow.meta.inbound,
+            crate::quality::Source::SharedOrMixed,
+        );
+        let (remote, decision, _) = dial_decided(&inner, &runtime, &mut flow, decision)
+            .await
+            .inspect_err(|failed| {
+                if let Some(quality) = &flow.quality {
+                    quality.failed(&failed.error);
+                }
+            })?;
         tracing::info!("{}", decision.match_text(&flow, &runtime.live()));
         let record = record_of(&flow, &decision, &remote);
         let all_closed = || DialFailure {
@@ -133,7 +144,7 @@ impl RoutePlan for Plan {
                 return Err(all_closed());
             }
             let conn = ConnTag::of(&record);
-            let registration = inner.table.prepare(record, 0);
+            let registration = inner.table.prepare(record, 0).observing(flow.quality);
             let held = Held {
                 table: inner.table.clone(),
                 tracked: registration.tracked().clone(),
@@ -153,7 +164,10 @@ impl RoutePlan for Plan {
             return Err(all_closed());
         };
         Ok(Upstream {
-            stream: Box::new(MeteredStream::new(remote, registration)),
+            stream: Box::new(MeteredStream::new(
+                remote,
+                registration.observing(flow.quality),
+            )),
             conn: Some(conn),
             held: None,
         })
