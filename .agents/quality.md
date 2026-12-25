@@ -23,7 +23,8 @@ period and rotates its identifiers. Read before the change if the old history is
 needed. Existing sockets keep forwarding and do not join the new period. A
 configuration reload gives new flows a new configuration identifier within the
 period. A selection change leaves existing flows with their original entries.
-Stopping or shutting down discards the period and its duplicate handles.
+Stopping or replacing the period releases its duplicate handles even if a read
+is in flight. An old dial cannot register another socket in a retired period.
 Starts during or after shutdown are ignored until the engine reopens. A read
 racing with replacement may return `None`.
 
@@ -45,7 +46,9 @@ A gap can remove a flow's opening event while its final reading remains.
 ## Interpreting a trace
 
 - An `Attempt` identifies a flow and attempt number, inbound kind, route,
-  selected exit, optional carrier and time to complete that attempt. A retry
+  selected exit, optional carrier and time to complete that attempt. The route
+  identifies the routing decision. Check the carrier and actual TCP entry
+  separately when a node dials through another group. A retry
   adds an attempt. Only `Failed` gives the final dial failure. A successful
   outbound followed by a failed local reply yields `Aborted`. Cancellation,
   local resource exhaustion and a peer failure have different meanings.
@@ -84,7 +87,8 @@ in events. Inspect `paired_intervals` alongside `readings` and `dropped`.
 Only calibrated Linux and Android sender counters on dedicated sockets with
 positive paired bytes expose `retransmitted_fraction()`. It divides the sum of
 retransmitted bytes by the sum of sent bytes including repeats over the same
-intervals. This describes local TCP transmission to the peer. It cannot
+intervals. This includes handshake traffic on observed sockets even when the
+attempt later fails. It describes local TCP transmission to the peer. It cannot
 determine download retransmissions, end-to-end packet loss or fault location.
 Darwin zero-window behaviour and the Windows denominator need independent
 validation before exposing a fraction.

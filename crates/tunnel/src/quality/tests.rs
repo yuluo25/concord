@@ -334,6 +334,46 @@ async fn capacity_limits_monitoring_without_closing_either_socket() {
 }
 
 #[tokio::test]
+async fn an_in_flight_read_cannot_keep_or_add_sockets_after_a_period_ends() {
+    let capacity = NonZeroUsize::new(8).unwrap();
+    let platform: Arc<dyn Platform> = Arc::new(NativePlatform::new());
+    for end in [
+        Monitor::stop,
+        Monitor::network_changed,
+        |monitor: &Monitor| monitor.start(NonZeroUsize::new(8).unwrap()),
+    ] {
+        let monitor = Monitor::default();
+        monitor.start(capacity);
+        let in_flight = monitor.session.load_full().unwrap();
+        let observer = flow(&in_flight)
+            .observer(&example(OutboundKind::Direct), None, &platform)
+            .unwrap();
+        let (stream, mut peer) = tcp_pair().await;
+        let mut owned = OwnedTcp::from(stream).observed(observer.as_ref());
+        assert_eq!(in_flight.snapshot().active, 1);
+        let slot = lock(&in_flight.active)
+            .sockets
+            .values()
+            .next()
+            .unwrap()
+            .clone();
+        end(&monitor);
+        assert!(lock(&slot).is_none());
+        assert_eq!(in_flight.snapshot().active, 0);
+        assert!(observer.connected(owned.stream(), None).is_none());
+        owned.write_all(b"x").await.unwrap();
+        assert_eq!(peer.read_u8().await.unwrap(), b'x');
+        drop(owned);
+        assert_eq!(peer.read(&mut [0]).await.unwrap(), 0);
+        if let Some(current) = monitor.snapshot() {
+            assert_ne!(current.run, in_flight.run);
+            assert_eq!(current.active, 0);
+            assert!(current.events.is_empty());
+        }
+    }
+}
+
+#[tokio::test]
 async fn stopping_an_observation_period_releases_its_handles_while_the_socket_is_live() {
     let monitor = Monitor::default();
     monitor.start(NonZeroUsize::new(8).unwrap());

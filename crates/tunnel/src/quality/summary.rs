@@ -79,7 +79,7 @@ impl Summary {
         }
     }
 
-    /// Fraction of sender bytes reported as retransmitted on kernels calibrated with packet traces.
+    /// Fraction of locally sent bytes reported as retransmitted on calibrated platforms.
     pub fn retransmitted_fraction(&self) -> Option<f64> {
         if cfg!(any(target_os = "linux", target_os = "android"))
             && self.source == Source::User

@@ -128,16 +128,33 @@ impl crate::ConnTable {
 
 impl Monitor {
     pub(crate) fn start(&self, capacity: NonZeroUsize) {
-        self.session.store(Some(Session::new(capacity)));
+        Self::retire(self.session.swap(Some(Session::new(capacity))));
     }
 
     pub(crate) fn stop(&self) {
-        self.session.store(None);
+        Self::retire(self.session.swap(None));
     }
 
     pub(crate) fn network_changed(&self) {
-        self.session
+        let old = self
+            .session
             .rcu(|active| active.as_ref().map(|s| Session::new(s.capacity)));
+        Self::retire(old);
+    }
+
+    fn retire(previous: Option<Arc<Session>>) {
+        let Some(session) = previous else {
+            return;
+        };
+        let sockets = {
+            let mut active = lock(&session.active);
+            active.retired = true;
+            std::mem::take(&mut active.sockets)
+        };
+        // A snapshot can hold both the old session and copies of its slots.
+        for slot in sockets.into_values() {
+            lock(&slot).take();
+        }
     }
 
     pub(crate) fn snapshot(&self) -> Option<Snapshot> {
@@ -174,7 +191,13 @@ struct Journal {
     events: VecDeque<Event>,
 }
 
-type Slot = Arc<Mutex<Option<Open>>>;
+type Slot = Mutex<Option<Open>>;
+
+#[derive(Default)]
+struct Registry {
+    retired: bool,
+    sockets: HashMap<u64, Arc<Slot>>,
+}
 
 struct Session {
     run: u64,
@@ -184,7 +207,7 @@ struct Session {
     capacity: NonZeroUsize,
     fd_ceiling: Option<u64>,
     ids: AtomicU64,
-    active: Mutex<HashMap<u64, Slot>>,
+    active: Mutex<Registry>,
     journal: Mutex<Journal>,
 }
 
@@ -236,7 +259,7 @@ impl Session {
     }
 
     fn snapshot(&self) -> Snapshot {
-        let slots: Vec<_> = lock(&self.active).values().cloned().collect();
+        let slots: Vec<_> = lock(&self.active).sockets.values().cloned().collect();
         for slot in &slots {
             if let Some(open) = lock(slot).as_mut()
                 && open.due()
@@ -245,8 +268,8 @@ impl Session {
                 open.endpoint.report(self, reading);
             }
         }
-        let active = lock(&self.active).len();
         let journal = lock(&self.journal);
+        let active = lock(&self.active).sockets.len();
         Snapshot {
             run: self.run,
             started: self.started,
@@ -325,7 +348,10 @@ impl TcpObserver for Observer {
         };
         let pressure = self.platform.upgrade()?.fd_pressure();
         let mut active = lock(&session.active);
-        if active.len() >= session.capacity.get() || pressure {
+        if active.retired {
+            return None;
+        }
+        if active.sockets.len() >= session.capacity.get() || pressure {
             drop(active);
             endpoint.report(&session, Reading::missing(Status::Limit));
             return None;
@@ -355,21 +381,25 @@ impl TcpObserver for Observer {
                 rtt: None,
             }),
         };
-        active.insert(socket, Arc::new(Mutex::new(Some(open))));
+        let slot = Arc::new(Mutex::new(Some(open)));
+        let ticket = Ticket {
+            session: self.session.clone(),
+            socket,
+            slot: Arc::downgrade(&slot),
+        };
+        active.sockets.insert(socket, slot);
         drop(active);
         if self.owner.is_some() {
             self.set_coverage(Coverage::Tcp);
         }
-        Some(Arc::new(Ticket {
-            session: self.session.clone(),
-            socket,
-        }))
+        Some(Arc::new(ticket))
     }
 }
 
 struct Ticket {
     session: Weak<Session>,
     socket: u64,
+    slot: Weak<Slot>,
 }
 
 impl Drop for Ticket {
@@ -377,15 +407,14 @@ impl Drop for Ticket {
         let Some(session) = self.session.upgrade() else {
             return;
         };
-        let slot = lock(&session.active).get(&self.socket).cloned();
-        if let Some(slot) = slot
+        if let Some(slot) = self.slot.upgrade()
             && let Some(mut open) = lock(&slot).take()
         {
             let reading = open.read(true);
             drop(open.socket);
             open.endpoint.report(&session, reading);
         }
-        lock(&session.active).remove(&self.socket);
+        lock(&session.active).sockets.remove(&self.socket);
     }
 }
 
