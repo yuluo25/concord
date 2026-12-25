@@ -176,17 +176,15 @@ impl Registration {
 impl Drop for Registration {
     fn drop(&mut self) {
         let table = &self.tracked.table;
-        table.usage.leave(&self.tracked.record);
-        let end = self.tracked.record.settle_end();
-        if let Some(flow) = &self.quality {
-            flow.ended(if self.tracked.record.cancel.is_cancelled() {
-                EndReason::Core
-            } else {
-                end.reason
-            });
-        }
-        self.tracked.record.close();
+        let record = &self.tracked.record;
+        table.usage.leave(record);
+        let end = record.settle_end();
+        let by_core = self.quality.is_some() && record.cancel.is_cancelled();
+        record.close();
         table.retire(&self.tracked);
+        if let Some(flow) = &self.quality {
+            flow.ended(if by_core { EndReason::Core } else { end.reason });
+        }
         // A destructor may deliver events while its caller's panic is still unwinding.
         if std::thread::panicking() {
             if let Err(payload) = catch_unwind(AssertUnwindSafe(|| table.hand_over())) {
@@ -336,14 +334,14 @@ impl ConnTable {
     /// history once, and queues the `closed` it owes if it was listed.
     fn retire(&self, tracked: &Tracked) {
         let mut retired = lock(&tracked.retired);
-        let first = !std::mem::replace(&mut *retired, true);
-        if first && tracked.listed.load(Ordering::Relaxed) {
-            self.delivery.push(Note::Closed(tracked.record.clone()));
+        if std::mem::replace(&mut *retired, true) {
+            return;
         }
-        drop(retired);
         self.remove_open(&tracked.record);
-        if first {
-            self.remember_closed(&tracked.record);
+        self.remember_closed(&tracked.record);
+        // Another connection's drainer can deliver this note as soon as it is queued.
+        if tracked.listed.load(Ordering::Relaxed) {
+            self.delivery.push(Note::Closed(tracked.record.clone()));
         }
     }
 
@@ -1463,6 +1461,55 @@ mod tests {
                 "seq {seq} must observe Request followed by exactly one closed"
             );
         }
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn a_close_reaches_the_sink_only_after_the_connection_left_both_indexes() {
+        #[derive(Default)]
+        struct Watch {
+            table: std::sync::OnceLock<std::sync::Weak<ConnTable>>,
+            seen: AtomicUsize,
+            early: AtomicBool,
+        }
+
+        impl EventSink for Watch {
+            fn enabled(&self) -> bool {
+                true
+            }
+
+            fn publish(&self, _: CoreEvent) {}
+
+            fn wants_connection_counters(&self) -> bool {
+                false
+            }
+
+            fn closed(&self, record: &ConnRecord) {
+                let table = self.table.get().unwrap().upgrade().unwrap();
+                if table.is_open(&record.id) || table.by_seq.contains_key(&record.seq) {
+                    self.early.store(true, Ordering::Relaxed);
+                }
+                self.seen.fetch_add(1, Ordering::Relaxed);
+            }
+        }
+
+        let sink = Arc::new(Watch::default());
+        let table = ConnTable::new(sink.clone(), crate::test_tasks());
+        sink.table.set(Arc::downgrade(&table)).unwrap();
+        let start = Arc::new(tokio::sync::Barrier::new(64));
+        let mut handles = Vec::new();
+        for _ in 0..64 {
+            let registration = table.register(record(false), 0);
+            let start = start.clone();
+            handles.push(tokio::spawn(async move {
+                start.wait().await;
+                drop(registration);
+            }));
+        }
+        for handle in handles {
+            handle.await.unwrap();
+        }
+        assert_eq!(sink.seen.load(Ordering::Relaxed), 64);
+        assert!(!sink.early.load(Ordering::Relaxed));
     }
 
     #[tokio::test]
