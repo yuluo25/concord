@@ -20,6 +20,7 @@ mod module;
 mod module_status;
 mod probe;
 mod proxy;
+mod quality;
 mod state;
 mod stats;
 
@@ -32,5 +33,6 @@ pub use module::*;
 pub use module_status::*;
 pub use probe::*;
 pub use proxy::*;
+pub use quality::*;
 pub use state::*;
 pub use stats::*;

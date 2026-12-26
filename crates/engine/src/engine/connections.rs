@@ -4,6 +4,7 @@ use concord_common::ConnRecord;
 use concord_common::sync::lock;
 
 use super::Engine;
+use crate::quality;
 use crate::usage::{UsageBatch, UsageMeasure};
 
 impl Engine {
@@ -25,6 +26,32 @@ impl Engine {
 
     pub fn quality_snapshot(&self) -> Option<crate::quality::Snapshot> {
         self.table.quality_snapshot()
+    }
+
+    pub fn configure_quality(
+        &self,
+        settings: quality::Settings,
+        capacity: std::num::NonZeroUsize,
+    ) -> Result<(), crate::Failure> {
+        let ticket = self.life_ticket()?;
+        let _guard = lock(&self.quality_control);
+        self.lifetime.still(ticket)?;
+        self.table.configure_quality(settings, capacity);
+        Ok(())
+    }
+
+    pub fn take_quality(
+        &self,
+        room: usize,
+        wire: &dyn quality::Measure,
+    ) -> Option<Arc<quality::Batch>> {
+        let _guard = lock(&self.quality_control);
+        self.table.take_quality(room, wire)
+    }
+
+    pub fn ack_quality(&self, id: u64) {
+        let _guard = lock(&self.quality_control);
+        self.table.ack_quality(id);
     }
 
     pub fn traffic_now(&self, only_proxy: bool) -> (i64, i64) {

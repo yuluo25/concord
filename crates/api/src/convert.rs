@@ -52,6 +52,7 @@ mod mesh;
 mod module;
 mod probe;
 mod profile;
+mod quality;
 mod stats;
 
 pub use self::stats::core_stats;
@@ -67,6 +68,7 @@ pub use self::probe::{outbound_ip, service_item};
 pub use self::profile::{
     compose_rejected, compose_report, profile_inspect, profile_preview, rejected_at,
 };
+pub use self::quality::{QualityWire, quality_batch};
 
 pub fn unix_millis(at: SystemTime) -> i64 {
     at.duration_since(UNIX_EPOCH).map_or(0, |elapsed| {

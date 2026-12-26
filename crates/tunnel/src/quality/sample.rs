@@ -2,7 +2,7 @@ use std::io;
 
 use concord_platform::TcpInfo;
 
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Hash)]
 pub enum Status {
     Measured,
     Idle,
@@ -32,6 +32,16 @@ pub struct Reading {
 }
 
 impl Reading {
+    pub(super) fn for_recording(mut self, previous: Option<TcpInfo>) -> Self {
+        // An older kernel may expose a smoothed RTT but no send count. Polling an
+        // unchanged socket must not give one stale value more statistical weight.
+        if self.status == Status::Partial && self.delta.sent_bytes.is_none() && self.raw == previous
+        {
+            self.raw = None;
+        }
+        self
+    }
+
     pub(super) fn missing(status: Status) -> Self {
         Self {
             status,

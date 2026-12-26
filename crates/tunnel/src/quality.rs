@@ -19,10 +19,17 @@ use crate::runtime::Runtime;
 
 mod flow;
 pub(crate) use flow::{Flow, start_attempt};
+mod recording;
+pub use recording::{Batch, Entry, Measure, Missing, Settings};
+use recording::{Matches, Recorder};
+mod probe;
+pub use probe::{ProbePath, ProbeSample};
 mod sample;
 mod summary;
 pub use sample::{Delta, Reading, Status};
 pub use summary::{Source, Summary};
+
+const CALIBRATED: bool = cfg!(any(target_os = "linux", target_os = "android"));
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq, Hash)]
 pub struct Node {
@@ -124,6 +131,28 @@ impl crate::ConnTable {
     pub fn quality_network_changed(&self) {
         self.quality.network_changed();
     }
+
+    pub fn configure_quality(&self, settings: Settings, capacity: NonZeroUsize) {
+        self.quality.configure(settings, capacity);
+    }
+
+    pub fn take_quality(&self, room: usize, wire: &dyn Measure) -> Option<Arc<Batch>> {
+        if let Some(session) = self.quality.session.load_full()
+            && let Some(recorder) = &session.recorder
+        {
+            return recorder.take(room, wire, || session.sample(false));
+        }
+        let empty = Batch::default();
+        (wire.batch(&empty) <= room).then(|| Arc::new(empty))
+    }
+
+    pub fn ack_quality(&self, id: u64) {
+        if let Some(session) = self.quality.session.load().as_ref()
+            && let Some(recorder) = &session.recorder
+        {
+            recorder.ack(id);
+        }
+    }
 }
 
 impl Monitor {
@@ -135,10 +164,30 @@ impl Monitor {
         Self::retire(self.session.swap(None));
     }
 
+    fn configure(&self, settings: Settings, capacity: NonZeroUsize) {
+        if let Some(session) = self.session.load().as_ref()
+            && let Some(recorder) = &session.recorder
+            && recorder.settings == settings
+            && session.capacity == capacity
+        {
+            return;
+        }
+        let recorder = Recorder::new(settings, capacity);
+        let next = Session::with_recorder(capacity, Some(Arc::new(recorder)));
+        Self::retire(self.session.swap(Some(next)));
+    }
+
     pub(crate) fn network_changed(&self) {
-        let old = self
-            .session
-            .rcu(|active| active.as_ref().map(|s| Session::new(s.capacity)));
+        if let Some(session) = self.session.load_full()
+            && session.recorder.is_some()
+        {
+            session.sample(true);
+        }
+        let old = self.session.rcu(|active| {
+            active
+                .as_ref()
+                .map(|s| Session::with_recorder(s.capacity, s.recorder.clone()))
+        });
         Self::retire(old);
     }
 
@@ -209,12 +258,21 @@ struct Session {
     ids: AtomicU64,
     active: Mutex<Registry>,
     journal: Mutex<Journal>,
+    recorder: Option<Arc<Recorder>>,
 }
 
 impl Session {
     fn new(capacity: NonZeroUsize) -> Arc<Self> {
+        Self::with_recorder(capacity, None)
+    }
+
+    fn with_recorder(capacity: NonZeroUsize, recorder: Option<Arc<Recorder>>) -> Arc<Self> {
+        let run = rand::random();
+        if let Some(sink) = &recorder {
+            sink.start_period(run);
+        }
         Arc::new(Self {
-            run: rand::random(),
+            run,
             started: SystemTime::now(),
             origin: Instant::now(),
             hash: RandomState::new(),
@@ -223,6 +281,7 @@ impl Session {
             ids: AtomicU64::new(1),
             active: Mutex::default(),
             journal: Mutex::default(),
+            recorder,
         })
     }
 
@@ -234,17 +293,25 @@ impl Session {
         let provider = provider
             .filter(|p| !p.is_empty())
             .or(info.provider.as_deref());
-        Node {
+        let node = Node {
             config,
             provider: provider.map(|p| self.hash.hash_one(p)),
             id: self
                 .hash
                 .hash_one((provider, &info.name, &info.addr, info.kind)),
             kind: info.kind,
+        };
+        if let Some(recorder) = &self.recorder {
+            recorder.identify(self.run, node, info, provider);
         }
+        node
     }
 
-    fn record(&self, observation: Observation) {
+    fn record(&self, observation: Observation, matches: Matches) {
+        if let Some(recorder) = &self.recorder {
+            recorder.observe(self.run, observation, matches);
+            return;
+        }
         let mut journal = lock(&self.journal);
         if journal.events.len() == self.capacity.get() {
             journal.events.pop_front();
@@ -258,16 +325,20 @@ impl Session {
         });
     }
 
-    fn snapshot(&self) -> Snapshot {
+    fn sample(&self, closing: bool) {
         let slots: Vec<_> = lock(&self.active).sockets.values().cloned().collect();
         for slot in &slots {
             if let Some(open) = lock(slot).as_mut()
-                && open.due()
+                && (closing || open.due())
             {
-                let reading = open.read(false);
+                let reading = open.read(self, closing);
                 open.endpoint.report(self, reading);
             }
         }
+    }
+
+    fn snapshot(&self) -> Snapshot {
+        self.sample(false);
         let journal = lock(&self.journal);
         let active = lock(&self.active).sockets.len();
         Snapshot {
@@ -343,7 +414,14 @@ impl TcpObserver for Observer {
             socket,
             entry: self.entry,
             owner: self.owner,
-            peer: peer.map(|addr| session.hash.hash_one(addr)),
+            peer: peer.and_then(|addr| match &session.recorder {
+                Some(recorder) => recorder.peer(self.entry, addr),
+                None => Some(session.hash.hash_one(addr)),
+            }),
+            matches: self
+                .owner
+                .and_then(|_| self.flow.upgrade())
+                .map_or_else(Matches::default, |flow| flow.matches()),
             ipv6: peer.map(|addr| addr.is_ipv6()),
         };
         let pressure = self.platform.upgrade()?.fd_pressure();
@@ -410,7 +488,7 @@ impl Drop for Ticket {
         if let Some(slot) = self.slot.upgrade()
             && let Some(mut open) = lock(&slot).take()
         {
-            let reading = open.read(true);
+            let reading = open.read(&session, true);
             drop(open.socket);
             open.endpoint.report(&session, reading);
         }
@@ -424,18 +502,22 @@ struct Endpoint {
     peer: Option<u64>,
     ipv6: Option<bool>,
     owner: Option<(u64, u32)>,
+    matches: Matches,
 }
 
 impl Endpoint {
     fn report(&self, session: &Session, reading: Reading) {
-        session.record(Observation::Tcp {
-            socket: self.socket,
-            entry: self.entry,
-            peer: self.peer,
-            ipv6: self.ipv6,
-            owner: self.owner,
-            reading,
-        });
+        session.record(
+            Observation::Tcp {
+                socket: self.socket,
+                entry: self.entry,
+                peer: self.peer,
+                ipv6: self.ipv6,
+                owner: self.owner,
+                reading,
+            },
+            self.matches,
+        );
     }
 }
 
@@ -452,12 +534,17 @@ impl Open {
             .is_none_or(|t| t.elapsed() >= crate::table::REPORT_INTERVAL)
     }
 
-    fn read(&mut self, final_sample: bool) -> Reading {
+    fn read(&mut self, session: &Session, final_sample: bool) -> Reading {
         let now = Instant::now();
+        let previous = self.previous;
         let mut reading = Reading::next(&mut self.previous, tcp_info(&self.socket));
         reading.final_sample = final_sample;
         self.last = Some(now);
-        reading
+        if session.recorder.is_some() {
+            reading.for_recording(previous)
+        } else {
+            reading
+        }
     }
 }
 

@@ -18,6 +18,9 @@ use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpStream};
 use tokio::time::timeout;
 
+#[path = "quality/recording.rs"]
+mod recording;
+
 const WAIT: Duration = Duration::from_secs(10);
 const PAYLOAD: &[u8] = b"private-test-payload";
 

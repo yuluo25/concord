@@ -57,6 +57,7 @@ fn summaries_pair_only_valid_intervals_and_quarantine_pooled_samples() {
     let entry = session.node(1, &example(OutboundKind::Vless), None);
     let mut endpoint = Endpoint {
         socket: 9,
+        matches: Matches::default(),
         entry,
         peer: Some(42),
         ipv6: Some(false),

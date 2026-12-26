@@ -619,6 +619,7 @@ impl Engine {
     /// A DNS connection opened over the network the device left may stay open and never answer,
     /// so the upstream connections go with the cached answers.
     pub fn network_changed(&self) {
+        self.route.network_changed();
         {
             let _guard = lock(&self.quality_control);
             self.table.quality_network_changed();

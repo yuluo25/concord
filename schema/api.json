@@ -512,6 +512,39 @@
       }
     },
     {
+      "name": "quality.configure",
+      "kind": "unary",
+      "exec": "serial",
+      "params": {
+        "$ref": "#/$defs/QualityConfigureParams"
+      },
+      "result": {
+        "$ref": "#/$defs/Empty"
+      }
+    },
+    {
+      "name": "quality.take",
+      "kind": "unary",
+      "exec": "concurrent",
+      "params": {
+        "$ref": "#/$defs/Empty"
+      },
+      "result": {
+        "$ref": "#/$defs/QualityBatch"
+      }
+    },
+    {
+      "name": "quality.ack",
+      "kind": "unary",
+      "exec": "concurrent",
+      "params": {
+        "$ref": "#/$defs/QualityAckParams"
+      },
+      "result": {
+        "$ref": "#/$defs/Empty"
+      }
+    },
+    {
       "name": "connection.watch",
       "kind": "stream",
       "exec": "inline",
@@ -815,6 +848,17 @@
       },
       "result": {
         "$ref": "#/$defs/ServiceList"
+      }
+    },
+    {
+      "name": "probe.speed",
+      "kind": "unary",
+      "exec": "concurrent",
+      "params": {
+        "$ref": "#/$defs/SpeedParams"
+      },
+      "result": {
+        "$ref": "#/$defs/SpeedResult"
       }
     },
     {
@@ -4388,6 +4432,239 @@
         "id"
       ]
     },
+    "QualityConfigureParams": {
+      "type": "object",
+      "properties": {
+        "enabled": {
+          "type": "boolean"
+        },
+        "key": {
+          "type": [
+            "string",
+            "null"
+          ],
+          "description": "Host-local random key, 64 hexadecimal characters, required to enable."
+        },
+        "scope": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "app": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "service": {
+          "type": [
+            "string",
+            "null"
+          ]
+        }
+      },
+      "required": [
+        "enabled"
+      ]
+    },
+    "QualityBatch": {
+      "type": "object",
+      "properties": {
+        "enabled": {
+          "type": "boolean"
+        },
+        "id": {
+          "type": "integer",
+          "format": "uint64",
+          "minimum": 0
+        },
+        "epoch": {
+          "type": "string"
+        },
+        "networkChanged": {
+          "type": "boolean"
+        },
+        "networkAt": {
+          "type": [
+            "integer",
+            "null"
+          ],
+          "format": "int64"
+        },
+        "dropped": {
+          "type": "integer",
+          "format": "uint64",
+          "minimum": 0
+        },
+        "more": {
+          "type": "boolean"
+        },
+        "entries": {
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/QualityEntry"
+          }
+        }
+      },
+      "required": [
+        "enabled",
+        "id",
+        "epoch",
+        "networkChanged",
+        "dropped",
+        "more",
+        "entries"
+      ],
+      "description": "Single network epoch. A nonempty batch repeats until quality.ack names its id.\nUp to 4096 active sockets and 4096 queued groups per collection buffer."
+    },
+    "QualityEntry": {
+      "type": "object",
+      "properties": {
+        "at": {
+          "type": "integer",
+          "format": "int64"
+        },
+        "node": {
+          "type": "string"
+        },
+        "lookup": {
+          "type": "string",
+          "default": ""
+        },
+        "label": {
+          "type": "string",
+          "description": "A display name of at most 255 bytes, falling back to the transport kind."
+        },
+        "direct": {
+          "type": "boolean"
+        },
+        "shared": {
+          "type": "boolean"
+        },
+        "peer": {
+          "type": "string"
+        },
+        "app": {
+          "type": "boolean"
+        },
+        "service": {
+          "type": "boolean"
+        },
+        "attempts": {
+          "type": "integer",
+          "format": "uint64",
+          "minimum": 0
+        },
+        "attemptFailures": {
+          "type": "integer",
+          "format": "uint64",
+          "minimum": 0
+        },
+        "established": {
+          "type": "integer",
+          "format": "uint64",
+          "minimum": 0
+        },
+        "failed": {
+          "type": "integer",
+          "format": "uint64",
+          "minimum": 0
+        },
+        "timeouts": {
+          "type": "integer",
+          "format": "uint64",
+          "minimum": 0
+        },
+        "abnormal": {
+          "type": "integer",
+          "format": "uint64",
+          "minimum": 0
+        },
+        "samples": {
+          "type": "integer",
+          "format": "uint64",
+          "minimum": 0
+        },
+        "rttUs": {
+          "type": [
+            "integer",
+            "null"
+          ],
+          "format": "uint64",
+          "minimum": 0
+        },
+        "sentBytes": {
+          "type": "integer",
+          "format": "uint64",
+          "minimum": 0
+        },
+        "retransmittedBytes": {
+          "type": "integer",
+          "format": "uint64",
+          "minimum": 0
+        },
+        "calibrated": {
+          "type": "boolean"
+        },
+        "missing": {
+          "$ref": "#/$defs/QualityMissing"
+        }
+      },
+      "required": [
+        "at",
+        "node",
+        "label",
+        "direct",
+        "shared",
+        "peer",
+        "app",
+        "service",
+        "attempts",
+        "attemptFailures",
+        "established",
+        "failed",
+        "timeouts",
+        "abnormal",
+        "samples",
+        "sentBytes",
+        "retransmittedBytes",
+        "calibrated",
+        "missing"
+      ]
+    },
+    "QualityMissing": {
+      "type": "string",
+      "enum": [
+        "",
+        "idle",
+        "partial",
+        "unsupported",
+        "shortRead",
+        "unavailable",
+        "limit",
+        "rebased",
+        "reset",
+        "inconsistent",
+        "nonTcp",
+        "unobserved",
+        "shared",
+        "uncalibrated"
+      ]
+    },
+    "QualityAckParams": {
+      "type": "object",
+      "properties": {
+        "id": {
+          "type": "integer",
+          "format": "uint64",
+          "minimum": 0
+        }
+      },
+      "required": [
+        "id"
+      ]
+    },
     "ConnectionWatchParams": {
       "type": "object",
       "properties": {
@@ -6252,6 +6529,225 @@
         "checkedAt",
         "epoch",
         "version"
+      ]
+    },
+    "SpeedParams": {
+      "type": "object",
+      "properties": {
+        "proxy": {
+          "type": "string"
+        },
+        "mode": {
+          "$ref": "#/$defs/SpeedMode"
+        },
+        "family": {
+          "$ref": "#/$defs/SpeedFamily"
+        },
+        "endpoint": {
+          "type": "string"
+        },
+        "maxBytes": {
+          "type": "integer",
+          "format": "uint32",
+          "minimum": 0
+        },
+        "timeoutMs": {
+          "type": "integer",
+          "format": "uint32",
+          "minimum": 0
+        },
+        "serviceUrl": {
+          "type": [
+            "string",
+            "null"
+          ]
+        }
+      },
+      "required": [
+        "proxy",
+        "mode",
+        "family",
+        "endpoint",
+        "maxBytes",
+        "timeoutMs"
+      ]
+    },
+    "SpeedMode": {
+      "type": "string",
+      "enum": [
+        "quick",
+        "deep"
+      ]
+    },
+    "SpeedFamily": {
+      "type": "string",
+      "enum": [
+        "auto",
+        "v4",
+        "v6"
+      ]
+    },
+    "SpeedResult": {
+      "type": "object",
+      "properties": {
+        "elapsedMs": {
+          "type": "integer",
+          "format": "uint64",
+          "minimum": 0
+        },
+        "attempts": {
+          "type": "integer",
+          "format": "uint32",
+          "minimum": 0
+        },
+        "samples": {
+          "type": "integer",
+          "format": "uint32",
+          "minimum": 0
+        },
+        "usedBytes": {
+          "type": "integer",
+          "format": "uint64",
+          "minimum": 0
+        },
+        "downloadBytes": {
+          "type": "integer",
+          "format": "uint64",
+          "minimum": 0
+        },
+        "uploadBytes": {
+          "type": "integer",
+          "format": "uint64",
+          "minimum": 0
+        },
+        "shortSample": {
+          "type": "boolean"
+        },
+        "epoch": {
+          "type": "integer",
+          "format": "uint64",
+          "minimum": 0
+        },
+        "version": {
+          "type": "integer",
+          "format": "uint64",
+          "minimum": 0
+        },
+        "network": {
+          "type": "integer",
+          "format": "uint64",
+          "minimum": 0
+        },
+        "family": {
+          "$ref": "#/$defs/SpeedFamily"
+        },
+        "entryFamily": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/SpeedFamily"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "downloadMs": {
+          "type": [
+            "number",
+            "null"
+          ],
+          "format": "double"
+        },
+        "uploadMs": {
+          "type": [
+            "number",
+            "null"
+          ],
+          "format": "double"
+        },
+        "latencyMs": {
+          "type": [
+            "number",
+            "null"
+          ],
+          "format": "double"
+        },
+        "jitterMs": {
+          "type": [
+            "number",
+            "null"
+          ],
+          "format": "double"
+        },
+        "downloadBps": {
+          "type": [
+            "number",
+            "null"
+          ],
+          "format": "double",
+          "description": "Rates in payload bytes per second."
+        },
+        "uploadBps": {
+          "type": [
+            "number",
+            "null"
+          ],
+          "format": "double"
+        },
+        "retransmission": {
+          "type": [
+            "number",
+            "null"
+          ],
+          "format": "double"
+        },
+        "retransmissionReason": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "serviceStatus": {
+          "type": [
+            "integer",
+            "null"
+          ],
+          "format": "uint16",
+          "minimum": 0,
+          "maximum": 65535
+        },
+        "serviceMs": {
+          "type": [
+            "number",
+            "null"
+          ],
+          "format": "double"
+        },
+        "serviceError": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "error": {
+          "type": [
+            "string",
+            "null"
+          ]
+        }
+      },
+      "required": [
+        "elapsedMs",
+        "attempts",
+        "samples",
+        "usedBytes",
+        "downloadBytes",
+        "uploadBytes",
+        "shortSample",
+        "epoch",
+        "version",
+        "network",
+        "family"
       ]
     },
     "MitmCertificate": {

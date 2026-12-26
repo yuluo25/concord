@@ -1,4 +1,5 @@
 use super::*;
+use crate::flow::FlowState;
 use crate::route::Decision;
 
 #[derive(Debug)]
@@ -7,6 +8,7 @@ pub(crate) struct Flow {
     config: u64,
     inbound: InboundKind,
     source: Source,
+    matches: std::sync::OnceLock<Matches>,
     pub(super) id: u64,
     progress: Mutex<Progress>,
 }
@@ -29,11 +31,8 @@ struct Progress {
     coverage: Option<Coverage>,
 }
 
-pub(crate) fn start_attempt(
-    quality: &mut Option<Arc<Flow>>,
-    decision: &Decision,
-) -> Option<Instant> {
-    let flow = quality.as_ref()?;
+pub(crate) fn start_attempt(state: &mut FlowState, decision: &Decision) -> Option<Instant> {
+    let flow = state.quality.as_ref()?;
     match decision.leaf.info().kind {
         OutboundKind::Reject
         | OutboundKind::RejectDrop
@@ -41,10 +40,20 @@ pub(crate) fn start_attempt(
         | OutboundKind::Pass
         | OutboundKind::PassRule
         | OutboundKind::Rematch => {
-            *quality = None;
+            state.quality = None;
             None
         }
-        _ => Some(flow.attempt()),
+        _ => {
+            flow.matches.get_or_init(|| {
+                flow.session
+                    .upgrade()
+                    .and_then(|session| {
+                        session.recorder.as_ref().map(|r| r.settings.matches(state))
+                    })
+                    .unwrap_or_default()
+            });
+            Some(flow.attempt())
+        }
     }
 }
 
@@ -60,9 +69,14 @@ impl Flow {
             config,
             inbound,
             source,
+            matches: std::sync::OnceLock::new(),
             id: session.next_id(),
             progress: Mutex::default(),
         })
+    }
+
+    pub(super) fn matches(&self) -> Matches {
+        self.matches.get().copied().unwrap_or_default()
     }
 
     pub(super) fn attempt(&self) -> Instant {
@@ -125,19 +139,22 @@ impl Flow {
         } else {
             Stage::Answering
         };
-        session.record(Observation::Attempt {
-            flow: self.id,
-            number: progress.number,
-            inbound: self.inbound,
-            route: session
-                .hash
-                .hash_one((&decision.chain, &decision.provider_chain)),
-            via: progress.via,
-            exit,
-            elapsed: started.elapsed(),
-            failure: failure.map(FailureKind::of),
-            local_exhaustion: failure.is_some_and(concord_platform::is_local_exhaustion),
-        });
+        session.record(
+            Observation::Attempt {
+                flow: self.id,
+                number: progress.number,
+                inbound: self.inbound,
+                route: session
+                    .hash
+                    .hash_one((&decision.chain, &decision.provider_chain)),
+                via: progress.via,
+                exit,
+                elapsed: started.elapsed(),
+                failure: failure.map(FailureKind::of),
+                local_exhaustion: failure.is_some_and(concord_platform::is_local_exhaustion),
+            },
+            self.matches(),
+        );
     }
 
     pub(crate) fn established(&self) {
@@ -147,11 +164,14 @@ impl Flow {
         let mut progress = lock(&self.progress);
         if let Some(exit) = progress.exit {
             progress.stage = Stage::Relaying;
-            session.record(Observation::Established {
-                flow: self.id,
-                exit,
-                coverage: progress.coverage.unwrap_or(Coverage::Unobserved),
-            });
+            session.record(
+                Observation::Established {
+                    flow: self.id,
+                    exit,
+                    coverage: progress.coverage.unwrap_or(Coverage::Unobserved),
+                },
+                self.matches(),
+            );
         }
     }
 
@@ -173,7 +193,7 @@ impl Flow {
             }
         };
         progress.stage = Stage::Idle;
-        session.record(event);
+        session.record(event, self.matches());
     }
 
     pub(crate) fn ended(&self, reason: EndReason) {
@@ -183,11 +203,14 @@ impl Flow {
         let mut progress = lock(&self.progress);
         progress.stage = Stage::Idle;
         if let Some(exit) = progress.exit {
-            session.record(Observation::Ended {
-                flow: self.id,
-                exit,
-                reason,
-            });
+            session.record(
+                Observation::Ended {
+                    flow: self.id,
+                    exit,
+                    reason,
+                },
+                self.matches(),
+            );
         }
     }
 }
@@ -212,12 +235,15 @@ impl Drop for Flow {
         let progress = lock(&self.progress);
         match (&progress.stage, progress.exit) {
             (Stage::Idle, _) => {}
-            (Stage::Relaying, Some(exit)) => session.record(Observation::Ended {
-                flow: self.id,
-                exit,
-                reason: EndReason::Core,
-            }),
-            _ => session.record(progress.aborted(self.id, EndReason::Core)),
+            (Stage::Relaying, Some(exit)) => session.record(
+                Observation::Ended {
+                    flow: self.id,
+                    exit,
+                    reason: EndReason::Core,
+                },
+                self.matches(),
+            ),
+            _ => session.record(progress.aborted(self.id, EndReason::Core), self.matches()),
         }
     }
 }

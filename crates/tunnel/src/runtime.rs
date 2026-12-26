@@ -430,6 +430,10 @@ impl Tunnel {
         &self.inner.table
     }
 
+    pub fn probe_path(&self, proxy: &str) -> Option<crate::quality::ProbePath> {
+        crate::quality::ProbePath::pinned(self.inner.own_runtime().ok()?, proxy)
+    }
+
     pub async fn dial_inner(&self, target: &Address, proxy: Option<&str>) -> io::Result<BoxStream> {
         let runtime = self.inner.own_runtime()?;
         let own = Self::own(&runtime, target, proxy);

@@ -372,7 +372,7 @@ pub(crate) async fn dial_once(
     dst: &Address,
     deadline: Instant,
 ) -> io::Result<BoxStream> {
-    let started = crate::quality::start_attempt(&mut flow.quality, decision);
+    let started = crate::quality::start_attempt(flow, decision);
     let attempt = async {
         let prepared = prepare(runtime, flow, decision, dst.clone()).await?;
         let reached = OnceLock::new();

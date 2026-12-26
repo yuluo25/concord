@@ -173,6 +173,9 @@ macro_rules! with_methods {
             { kind: sized, fun: usage_take, name: "usage.take", exec: Concurrent, params: $crate::types::Empty, result: $crate::types::UsageBatch, event: (), policy: None, cap: None }
             { kind: unary, fun: usage_ack, name: "usage.ack", exec: Concurrent, params: $crate::types::UsageAckParams, result: $crate::types::Empty, event: (), policy: None, cap: None }
             { kind: unary, fun: usage_stop, name: "usage.stop", exec: Concurrent, params: $crate::types::Empty, result: $crate::types::Empty, event: (), policy: None, cap: None }
+            { kind: unary, fun: quality_configure, name: "quality.configure", exec: Serial, params: $crate::types::QualityConfigureParams, result: $crate::types::Empty, event: (), policy: None, cap: None }
+            { kind: sized, fun: quality_take, name: "quality.take", exec: Concurrent, params: $crate::types::Empty, result: $crate::types::QualityBatch, event: (), policy: None, cap: None }
+            { kind: unary, fun: quality_ack, name: "quality.ack", exec: Concurrent, params: $crate::types::QualityAckParams, result: $crate::types::Empty, event: (), policy: None, cap: None }
             { kind: stream, fun: connection_watch, name: "connection.watch", exec: Inline, params: $crate::types::ConnectionWatchParams, result: $crate::types::ConnectionSnapshot, event: $crate::types::ConnectionDelta, policy: Resync, cap: None }
             { kind: unary, fun: connection_close, name: "connection.close", exec: Concurrent, params: $crate::types::ConnectionCloseParams, result: $crate::types::Empty, event: (), policy: None, cap: None }
             { kind: unary, fun: network_reset, name: "network.reset", exec: Concurrent, params: $crate::types::Empty, result: $crate::types::Empty, event: (), policy: None, cap: None }
@@ -201,6 +204,7 @@ macro_rules! with_methods {
 
             { kind: unary, fun: probe_outbound_ip, name: "probe.outboundIp", exec: Concurrent, params: $crate::types::OutboundIpParams, result: $crate::types::OutboundIp, event: (), policy: None, cap: None }
             { kind: unary, fun: probe_services, name: "probe.services", exec: Concurrent, params: $crate::types::ServicesParams, result: $crate::types::ServiceList, event: (), policy: None, cap: None }
+            { kind: unary, fun: probe_speed, name: "probe.speed", exec: Concurrent, params: $crate::types::SpeedParams, result: $crate::types::SpeedResult, event: (), policy: None, cap: None }
 
             { kind: unary, fun: mitm_certificate, name: "mitm.certificate", exec: Concurrent, params: $crate::types::Empty, result: $crate::types::MitmCertificate, event: (), policy: None, cap: Mitm }
             { kind: unary, fun: mitm_generate_certificate, name: "mitm.generateCertificate", exec: Concurrent, params: $crate::types::Empty, result: $crate::types::MitmCertificate, event: (), policy: None, cap: Mitm }

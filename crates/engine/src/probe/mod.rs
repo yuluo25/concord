@@ -4,6 +4,7 @@ mod outbound_ip;
 mod region;
 mod rules;
 mod services;
+pub mod speed;
 #[cfg(test)]
 mod testing;
 #[cfg(test)]
@@ -83,6 +84,7 @@ impl Claims {
 pub struct Prober {
     env: Arc<dyn ProbeEnv>,
     slots: Arc<Semaphore>,
+    bandwidth: tokio::sync::Mutex<()>,
     claims: Claims,
     services: services::Registry,
     born: tokio::time::Instant,
@@ -97,6 +99,7 @@ impl Prober {
         Self {
             env,
             slots: Arc::new(Semaphore::new(PROBE_CONCURRENCY)),
+            bandwidth: tokio::sync::Mutex::new(()),
             claims: Claims::default(),
             services: services::Registry::new(checkers),
             born: tokio::time::Instant::now(),

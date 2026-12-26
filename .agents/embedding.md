@@ -111,9 +111,74 @@ the id of an admitted request still in flight (string ids compare by decoded val
 `7` and `7.0` are two ids), whether it names a known method, an unknown one or none, is refused
 with `invalid_request` and a null id, leaving the first untouched. A message above `limits.maxMessage` is answered `payload_too_large` with a null id and the session goes on, over IPC and through
 `concord_send` alike, which does not copy it. What the core sends is held to the larger reply limit: an answer or an
-event above it is answered or counted as dropped, and a sized method (`usage.take`) keeps its batches within
+event above it is answered or counted as dropped, and a sized method (`usage.take`, `quality.take`) keeps its batches within
 `limits.maxMessage`. These refusals do not wait for the host to read: when its answers are
 backed up, the refusal is dropped and the request times out on the host's side.
+
+## Passive quality recording
+
+An embedded host opts in with `quality.configure`, passing `enabled: true` and an install-local random key as
+64 hexadecimal characters. Keep the key private. Use the same key and `scope` (a local profile id) for comparable
+history across process restarts. The node token covers the provider, proxy name, address and transport. The peer
+token covers the first hop's address and port and is absent for direct traffic. Never use a label as a join key.
+
+For a node shortcut, match `lookup` by exact name within the current scope. Keep distinct `node` values
+separate even when this match returns multiple nodes. Derive a scope key with HMAC-SHA256 over the UTF-8
+scope keyed by the decoded install key. With that binary scope key, compute HMAC-SHA256 over the bytes of
+`lookup` followed by the unmodified UTF-8 node name, prefixing **each** field with its 8-byte big-endian
+byte length. Encode the first eight digest bytes as lowercase hex. A missing or empty lookup cannot match.
+
+Optional `app` matches an existing process name, package, path or basename. Optional `service` matches the supplied
+ASCII DNS name or a subdomain, using the sniffed host when available. Both compare ignoring ASCII case. The core
+does no extra lookup. Only the two match flags leave it, and a pooled TCP sample carries neither. Reapplying
+an identical configuration to a running core keeps the recording intact. A change starts over. Use
+`enabled: false` to stop and clear pending data. Drain the queue before changing settings or ending the core.
+
+Take with `quality.take`, store each nonzero id at most once, then send `quality.ack` with that id. Collection
+samples active sockets when due. Drain `more` pages before waiting for another collection. An oversized reply to
+a long request id leaves the batch intact. A network change keeps the backlog, and the first batch of the next
+epoch includes `networkAt` in Unix ms, even without entries. Gaps and dropped records are not zeroes.
+
+Each entry is a delta for the second beginning at `at` in Unix ms. Multiple entries and pages may share a
+second. Attempts count retries individually, while established and failed count final business results. Timeouts
+are a subset of failures and abnormal ends. TCP counters belong to the actual transport entry. Only combine
+paired bytes with `calibrated` true to compute a local send retransmission fraction. Never infer download or
+end-to-end loss. Weight the mean smoothed RTT in `rttUs` by `samples`. Missing RTT has no samples. On kernels
+without a sent-byte counter, repeated polls of unchanged TCP info add no additional RTT samples.
+
+## Active speed probes
+
+Call `probe.speed` explicitly for one leaf proxy or DIRECT. Group selections, delay history and passive recording
+stay untouched. The host picks the nodes, confirms the traffic cost and limits the aggregate budget. The core
+shares its probe slots and runs only one deep measurement at a time. A call's `timeoutMs` covers waiting and all
+requests together, from 1000 to 120000 ms. Send `$/cancel` with the request id to stop. Across a batch compare
+`epoch`, `version` and `network` within a core session. Route, profile and network changes interrupt active calls.
+
+Supply HTTP(S) URLs without credentials, query or fragment for both targets. No redirects are followed. The server
+must answer `GET /__down?bytes=N` below that base with exactly N uncompressed bytes and accept `POST /__up`
+with an octet stream. Each request uses a fresh outbound stream. The optional `serviceUrl` gets a separate HEAD
+request and reports its HTTP status, including refusals. Explicit `v4` and `v6` choose the target address through
+the core resolver, retaining the original Host and TLS name. The proxy's first hop can use a different family.
+With `auto` the response keeps `auto` when the actual destination family is mixed or unknown.
+
+Both modes start with five zero-byte GETs. `latencyMs` is the median complete request time including connection
+setup and `jitterMs` is the nearest-rank p90 minus the median with at least three samples.
+`quick` sends no test payload. In `deep`, `maxBytes` from 64 KiB through 64 MiB is split across three upload and
+download pairs. The median rates in `uploadBps` and `downloadBps` use payload bytes per second from the HTTP
+request through its response, excluding connect and TLS setup. A direction measured for less than one second
+makes the sample short. Only complete 2xx transfers count toward rates and confirmed bytes. `usedBytes` also
+charges partial payload written or consumed within the budget. Wire traffic includes control messages, headers,
+buffered data, encryption and retransmissions in addition to that budget. A missing local TCP sender
+retransmission fraction carries a reason. A measured fraction covers the local sending leg only.
+`entryFamily` is present only for a consistent, observed TCP peer family. `uploadMs` and `downloadMs` total the
+times of completed transfers in each direction. An intermittent connect failure or 5xx keeps the other quick
+checks running. A failed check prevents the payload phase. Always read `samples` against actual `attempts`.
+
+The core refuses groups, non-forwarding actions and nodes routed through a separate policy or dialer.
+Use an upload endpoint only after it has agreed to the protocol and the user has authorized the transfer.
+The upload contract relies on a 2xx response acknowledging the entire posted body. The client also checks that
+the outbound stream accepted every byte. The optional HEAD result is separate from the transfer and latency
+metrics. The core never interprets an HTTP response as account access.
 
 ## Saved Apply
 

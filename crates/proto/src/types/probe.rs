@@ -5,6 +5,75 @@ use serde::{Deserialize, Serialize};
 
 use super::{Json, MitmIssue, MitmLineEntry};
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "lowercase")]
+pub enum SpeedMode {
+    Quick,
+    Deep,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "lowercase")]
+pub enum SpeedFamily {
+    Auto,
+    V4,
+    V6,
+}
+
+dto! {
+    pub struct SpeedParams {
+        pub proxy: String,
+        pub mode: SpeedMode,
+        pub family: SpeedFamily,
+        pub endpoint: String,
+        pub max_bytes: u32,
+        pub timeout_ms: u32,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        pub service_url: Option<String>,
+    }
+
+    pub struct SpeedResult {
+        pub elapsed_ms: u64,
+        pub attempts: u32,
+        pub samples: u32,
+        pub used_bytes: u64,
+        pub download_bytes: u64,
+        pub upload_bytes: u64,
+        pub short_sample: bool,
+        pub epoch: u64,
+        pub version: u64,
+        pub network: u64,
+        pub family: SpeedFamily,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        pub entry_family: Option<SpeedFamily>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        pub download_ms: Option<f64>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        pub upload_ms: Option<f64>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        pub latency_ms: Option<f64>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        pub jitter_ms: Option<f64>,
+        /// Rates in payload bytes per second.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        pub download_bps: Option<f64>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        pub upload_bps: Option<f64>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        pub retransmission: Option<f64>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        pub retransmission_reason: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        pub service_status: Option<u16>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        pub service_ms: Option<f64>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        pub service_error: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        pub error: Option<String>,
+    }
+}
+
 dto! {
     pub struct OutboundIpParams {
         pub proxy: String,

@@ -20,6 +20,7 @@ pub struct RouteCounters {
     watched: RouteWatch,
     sink: Arc<dyn EventSink>,
     rule_sets: watch::Sender<()>,
+    probes: watch::Sender<u64>,
 }
 
 impl RouteCounters {
@@ -29,7 +30,16 @@ impl RouteCounters {
             watched: RouteWatch::default(),
             sink,
             rule_sets: watch::Sender::new(()),
+            probes: watch::Sender::new(0),
         }
+    }
+
+    pub(crate) fn network_changed(&self) {
+        self.probes.send_modify(|network| *network += 1);
+    }
+
+    pub(crate) fn probe_changes(&self) -> watch::Receiver<u64> {
+        self.probes.subscribe()
     }
 
     /// A rule provider holds new content, or the providers themselves were replaced.
@@ -64,6 +74,9 @@ impl RouteCounters {
             view.running = running;
         }
         view.stamp.version += 1;
+        if self.probes.receiver_count() != 0 {
+            self.probes.send_modify(|_| {});
+        }
         if self.watched.0.load(Ordering::SeqCst) {
             let notify = self.sink.enqueue_route(*view);
             drop(view);

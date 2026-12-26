@@ -1,4 +1,4 @@
-//! `usage.*` as hosts reach it, over a server and a core that proxies.
+//! The host's usage and quality recordings over a server and a core that proxies.
 
 #![allow(
     clippy::disallowed_methods,
@@ -20,6 +20,8 @@ use tokio::net::{TcpListener, TcpStream};
 use tokio::task::JoinHandle;
 use tokio::time::timeout;
 
+#[path = "usage/quality.rs"]
+mod quality;
 mod support;
 use support::MemoryChannel;
 

@@ -12,6 +12,7 @@ use super::{Control, ControlOptions, Reload};
 use crate::bus::EventBus;
 
 mod peer_ports;
+mod quality;
 mod route;
 
 fn embedded() -> Arc<Control> {

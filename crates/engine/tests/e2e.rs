@@ -55,6 +55,9 @@ mod find_process;
 #[path = "e2e/outbound_ip_reuse.rs"]
 mod outbound_ip_reuse;
 
+#[path = "e2e/speed.rs"]
+mod speed;
+
 #[path = "e2e/mesh.rs"]
 mod mesh;
 

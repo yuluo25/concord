@@ -230,6 +230,15 @@ impl Engine {
         self.faults.tun()
     }
 
+    pub async fn probe_speed(
+        &self,
+        request: crate::probe::speed::Request,
+    ) -> crate::probe::speed::Report {
+        self.prober
+            .speed(&self.shared.tunnel, &self.route, request)
+            .await
+    }
+
     pub async fn probe_outbound_ip(
         &self,
         proxy: String,
