@@ -25,9 +25,11 @@ async fn an_explicit_family_keeps_the_original_tls_name_and_http_host() {
          rules:\n  - MATCH,REJECT\n"
     );
     rig.apply(&profile).await.unwrap();
+    let delay = Duration::from_millis(10);
     let serve = async {
         for _ in 0..5 {
             let socket = listener.accept().await.unwrap().0;
+            tokio::time::sleep(delay).await;
             let tls = acceptor.accept(socket).await.unwrap();
             assert_eq!(tls.get_ref().1.server_name(), Some("speed.test"));
             let mut stream = BufReader::new(tls);
@@ -44,9 +46,12 @@ async fn an_explicit_family_keeps_the_original_tls_name_and_http_host() {
                     .contains(&format!("host: speed.test:{port}\r\n"))
             );
             stream
-                .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 0\r\n\r\n")
+                .write_all(b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n")
                 .await
                 .unwrap();
+            stream.flush().await.unwrap();
+            tokio::time::sleep(delay).await;
+            stream.write_all(b"0\r\n\r\n").await.unwrap();
             stream.shutdown().await.unwrap();
         }
     };
@@ -66,6 +71,7 @@ async fn an_explicit_family_keeps_the_original_tls_name_and_http_host() {
         let report = rig.engine.probe_speed(request("speed.test")).await;
         assert_eq!(report.error, None);
         assert_eq!(report.samples, 5);
+        assert!(report.latency_ms.unwrap() >= (delay * 2).as_secs_f64() * 1000.);
         assert_eq!(report.family, IpVersion::Ipv4);
         assert_eq!(report.used_bytes, 0);
     };
@@ -80,7 +86,11 @@ async fn an_explicit_family_keeps_the_original_tls_name_and_http_host() {
     let verify = async {
         let report = rig.engine.probe_speed(request("wrong.test")).await;
         assert_eq!(report.error, Some(Fault::Tls));
+        assert_eq!(report.attempts, 1);
         assert_eq!(report.samples, 0);
+        assert_eq!(report.latency_ms, None);
+        assert_eq!(report.jitter_ms, None);
+        assert_eq!(report.entry_family, Some(IpVersion::Ipv4));
     };
     timeout(PATIENCE, async { tokio::join!(mismatch, verify) })
         .await

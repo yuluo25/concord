@@ -2,7 +2,7 @@ use std::net::IpAddr;
 use std::time::Duration;
 
 use concord_common::IpVersion;
-use concord_tunnel::quality::{Source, Summary};
+use concord_tunnel::quality::{ProbeSample, Source, Summary};
 
 use super::Report;
 use super::exchange::{Answer, Operation};
@@ -26,17 +26,37 @@ fn observe_family(previous: &mut Option<IpVersion>, family: IpVersion) {
     });
 }
 
-impl Measurements {
-    pub(super) fn observe(&mut self, op: Operation, answer: Answer) {
-        let family = match answer.sample.target_ip {
+pub(super) struct SocketReading<'a> {
+    measurements: &'a mut Measurements,
+    sample: Option<ProbeSample>,
+}
+
+impl Drop for SocketReading<'_> {
+    fn drop(&mut self) {
+        let Some(sample) = self.sample.take() else {
+            return;
+        };
+        let family = match sample.target_ip {
             Some(IpAddr::V4(_)) => IpVersion::Ipv4,
             Some(IpAddr::V6(_)) => IpVersion::Ipv6,
             None => IpVersion::Dual,
         };
-        let (entry, summary) = answer.sample.finish();
-        observe_family(&mut self.family, family);
-        observe_family(&mut self.entry, entry);
-        self.sender.add(summary);
+        let (entry, summary) = sample.finish();
+        observe_family(&mut self.measurements.family, family);
+        observe_family(&mut self.measurements.entry, entry);
+        self.measurements.sender.add(summary);
+    }
+}
+
+impl Measurements {
+    pub(super) fn connected(&mut self, sample: ProbeSample) -> SocketReading<'_> {
+        SocketReading {
+            measurements: self,
+            sample: Some(sample),
+        }
+    }
+
+    pub(super) fn observe(&mut self, op: Operation, answer: Answer) {
         match op {
             Operation::Latency => self.latency.push(answer.elapsed.as_secs_f64() * 1000.),
             Operation::Upload(bytes) => self.uploads.observe(bytes, answer.transfer),
@@ -66,10 +86,7 @@ impl Measurements {
         report.upload_bps = median(&mut self.uploads.rates);
         report.short_sample = deep
             && (self.downloads.duration < LARGE_ENOUGH || self.uploads.duration < LARGE_ENOUGH);
-        match self.sender.ratio() {
-            Ok(ratio) => report.retransmission = Some(ratio),
-            Err(reason) => report.retransmission_reason = Some(reason),
-        }
+        self.sender.finish(report);
     }
 }
 
@@ -107,8 +124,9 @@ fn median(samples: &mut [f64]) -> Option<f64> {
 
 #[derive(Default)]
 struct Sender {
-    sent: u128,
-    resent: u128,
+    sent: u64,
+    resent: u64,
+    uncalibrated: bool,
     reason: Option<&'static str>,
 }
 
@@ -120,23 +138,40 @@ impl Sender {
         };
         if summary.source == Source::SharedOrMixed {
             self.reason = Some("shared");
-        } else if summary.sent_bytes == 0 {
+        } else if summary.paired_intervals == 0 || summary.sent_bytes == 0 {
             self.reason = Some("noSample");
-        } else if summary.retransmitted_fraction().is_none() {
-            self.reason = Some("uncalibrated");
+        } else if summary.paired_intervals > summary.readings
+            || summary.retransmitted_bytes > summary.sent_bytes
+        {
+            self.reason = Some("unavailable");
         } else {
-            self.sent += summary.sent_bytes;
-            self.resent += summary.retransmitted_bytes;
+            let add = |total: u64, bytes: u128| total.checked_add(bytes.try_into().ok()?);
+            let (Some(sent), Some(resent)) = (
+                add(self.sent, summary.sent_bytes),
+                add(self.resent, summary.retransmitted_bytes),
+            ) else {
+                self.reason = Some("unavailable");
+                return;
+            };
+            self.sent = sent;
+            self.resent = resent;
+            self.uncalibrated |= summary.retransmitted_fraction().is_none();
         }
     }
 
-    fn ratio(&self) -> Result<f64, &'static str> {
+    fn finish(self, report: &mut Report) {
         if let Some(reason) = self.reason {
-            Err(reason)
+            report.retransmission_reason = Some(reason);
         } else if self.sent == 0 {
-            Err("noSample")
+            report.retransmission_reason = Some("noSample");
         } else {
-            Ok(self.resent as f64 / self.sent as f64)
+            report.tcp_sent_bytes = Some(self.sent);
+            report.tcp_retransmitted_bytes = Some(self.resent);
+            if self.uncalibrated {
+                report.retransmission_reason = Some("uncalibrated");
+            } else {
+                report.retransmission = Some(self.resent as f64 / self.sent as f64);
+            }
         }
     }
 }

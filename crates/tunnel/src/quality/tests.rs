@@ -158,6 +158,51 @@ fn node_identity_separates_providers_and_configs_and_rotates_per_session() {
 }
 
 #[test]
+fn a_direct_handoff_credits_the_node_that_took_the_connection() {
+    let session = session(8);
+    let platform: Arc<dyn Platform> = Arc::new(NativePlatform::new());
+    let direct = example(OutboundKind::Direct);
+    let carrier = example(OutboundKind::Tailscale);
+    let node = session.node(1, &carrier, None);
+    let handoff = || {
+        let flow = flow(&session);
+        let observer = flow.observer(&direct, None, &platform).unwrap();
+        let _ = observer.via(&carrier, None);
+        flow
+    };
+    let failed = handoff();
+    failed.failed(&io::ErrorKind::TimedOut.into());
+    let live = handoff();
+    live.established();
+    live.ended(EndReason::Reset);
+    let snapshot = session.snapshot();
+    assert_eq!(
+        snapshot
+            .events
+            .iter()
+            .map(|e| e.observation)
+            .collect::<Vec<_>>(),
+        [
+            Observation::Failed {
+                flow: failed.id,
+                exit: Some(node),
+                reason: FailureKind::Timeout
+            },
+            Observation::Established {
+                flow: live.id,
+                exit: node,
+                coverage: Coverage::Shared
+            },
+            Observation::Ended {
+                flow: live.id,
+                exit: node,
+                reason: EndReason::Reset
+            },
+        ]
+    );
+}
+
+#[test]
 fn the_journal_reports_exact_evictions_and_no_tcp_for_quic() {
     let session = session(2);
     flow(&session).failed(&io::ErrorKind::TimedOut.into());
@@ -231,6 +276,38 @@ async fn one_final_read_at_the_last_half_and_no_timer_or_stale_fd() {
     drop(ticket);
     let last = session.snapshot().events.pop().unwrap();
     assert!(matches!(last.observation, Observation::Tcp { socket: id, .. } if id != socket));
+}
+
+#[tokio::test]
+async fn a_period_boundary_and_the_last_half_cannot_both_finalize_a_socket() {
+    let session = session(8);
+    let platform: Arc<dyn Platform> = Arc::new(NativePlatform::new());
+    let flow = flow(&session);
+    let observer = flow
+        .observer(&example(OutboundKind::Socks5), None, &platform)
+        .unwrap();
+    let (mut stream, mut peer) = tcp_pair().await;
+    let ticket = observer.connected(&stream, None).unwrap();
+    stream.write_all(b"a").await.unwrap();
+    assert_eq!(peer.read_u8().await.unwrap(), b'a');
+    session.retire(true);
+    stream.write_all(b"b").await.unwrap();
+    assert_eq!(peer.read_u8().await.unwrap(), b'b');
+    drop(ticket);
+    let snapshot = session.snapshot();
+    assert_eq!(snapshot.active, 0);
+    assert_eq!(snapshot.events.len(), 1);
+    assert!(matches!(
+        snapshot.events[0].observation,
+        Observation::Tcp {
+            reading: Reading {
+                final_sample: true,
+                ..
+            },
+            ..
+        }
+    ));
+    assert!(observer.connected(&stream, None).is_none());
 }
 
 #[tokio::test]

@@ -10,7 +10,7 @@ use bytes::Bytes;
 use concord_common::{Address, BoxStream, IpVersion};
 use concord_download::http::Target;
 use concord_tls::{TlsConnector, TlsOptions, TrustStore};
-use concord_tunnel::quality::{ProbePath, ProbeSample};
+use concord_tunnel::quality::ProbePath;
 use http::{Method, Request, Response, header};
 use http_body_util::BodyExt;
 use hyper::body::{Body, Frame, Incoming, SizeHint};
@@ -20,7 +20,7 @@ use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
 use tokio::time::Instant;
 use url::{Position, Url};
 
-use super::Fault;
+use super::{Fault, Measurements};
 
 const RECORD_BYTES: usize = 16 * 1024;
 
@@ -107,7 +107,6 @@ pub(super) struct Answer {
     pub elapsed: Duration,
     pub transfer: Duration,
     pub status: u16,
-    pub sample: ProbeSample,
 }
 
 pub(super) struct Destination<'a> {
@@ -117,19 +116,14 @@ pub(super) struct Destination<'a> {
 }
 
 impl Destination<'_> {
-    async fn open(&self, trust: &Arc<TrustStore>) -> Result<(BoxStream, ProbeSample), Fault> {
-        let (stream, sample) = self
-            .path
-            .dial(&self.address)
-            .await
-            .map_err(|error| match error.kind() {
-                io::ErrorKind::TimedOut => Fault::Timeout,
-                io::ErrorKind::NotFound => Fault::Route,
-                _ => Fault::Connect,
-            })?;
+    async fn handshake(
+        &self,
+        stream: BoxStream,
+        trust: &Arc<TrustStore>,
+    ) -> Result<BoxStream, Fault> {
         let target = &self.endpoint.target;
         if !target.tls {
-            return Ok((stream, sample));
+            return Ok(stream);
         }
         let connector = TlsConnector::new(
             TlsOptions {
@@ -143,7 +137,7 @@ impl Destination<'_> {
             .connect(stream, &target.host)
             .await
             .map_err(|_| Fault::Tls)?;
-        Ok((Box::new(stream), sample))
+        Ok(Box::new(stream))
     }
 
     pub(super) async fn send(
@@ -151,10 +145,22 @@ impl Destination<'_> {
         op: Operation,
         trust: &Arc<TrustStore>,
         used: &Arc<AtomicU64>,
+        measurements: &mut Measurements,
     ) -> Result<Answer, Fault> {
         let request = self.endpoint.build(op)?;
         let start = Instant::now();
-        let (stream, sample) = self.open(trust).await?;
+        let (stream, sample) = self
+            .path
+            .dial(&self.address)
+            .await
+            .map_err(|error| match error.kind() {
+                io::ErrorKind::TimedOut => Fault::Timeout,
+                io::ErrorKind::NotFound => Fault::Route,
+                _ => Fault::Connect,
+            })?;
+        // A failed exchange or the outer deadline still has a socket reading.
+        let _reading = (!matches!(op, Operation::Service)).then(|| measurements.connected(sample));
+        let stream = self.handshake(stream, trust).await?;
         let before = used.load(Ordering::Relaxed);
         let io = UploadMeter {
             stream,
@@ -194,11 +200,11 @@ impl Destination<'_> {
             response = &mut receive => response,
             _ = driver => receive.await,
         }?;
+        let end = Instant::now();
         Ok(Answer {
-            elapsed: start.elapsed(),
-            transfer: sending.elapsed(),
+            elapsed: end - start,
+            transfer: end - sending,
             status,
-            sample,
         })
     }
 }
@@ -327,5 +333,28 @@ impl AsyncWrite for UploadMeter {
 
     fn poll_shutdown(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
         Pin::new(&mut self.stream).poll_shutdown(cx)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use tokio::io::{AsyncWriteExt, duplex};
+
+    use super::*;
+
+    #[tokio::test]
+    async fn only_written_payload_is_charged_when_the_head_and_body_are_split() {
+        let head = b"POST /__up HTTP/1.1\r\nContent-Length: 6\r\n\r";
+        let (stream, _peer) = duplex(head.len() + 4);
+        let used = Arc::new(AtomicU64::new(100));
+        let mut meter = UploadMeter {
+            stream: Box::new(stream),
+            delimiter: 0,
+            uploaded: Some(used.clone()),
+        };
+        meter.write_all(head).await.unwrap();
+        assert_eq!(used.load(Ordering::Relaxed), 100);
+        assert_eq!(meter.write(b"\nabcdef").await.unwrap(), 4);
+        assert_eq!(used.load(Ordering::Relaxed), 103);
     }
 }

@@ -211,6 +211,27 @@ mod tests {
     }
 
     #[test]
+    fn shorter_platform_replies_do_not_fill_missing_bytes_with_zero() {
+        let data = [0; 112];
+        for (decode, rtt_end, sent_end, retrans_end) in [
+            (darwin as fn(&[u8]) -> io::Result<TcpInfo>, 48, 72, 80),
+            (windows, 24, 56, 72),
+        ] {
+            for end in 0..=data.len() {
+                let reply = decode(&data[..end]);
+                if end < rtt_end {
+                    assert_eq!(reply.unwrap_err().kind(), io::ErrorKind::InvalidData);
+                    continue;
+                }
+                let info = reply.unwrap();
+                assert_eq!(info.rtt, None);
+                assert_eq!(info.sent_bytes, (end >= sent_end).then_some(0));
+                assert_eq!(info.retransmitted_bytes, (end >= retrans_end).then_some(0));
+            }
+        }
+    }
+
+    #[test]
     fn uninitialized_rtt_does_not_hide_valid_zero_counters() {
         let data = [0; 216];
         for decode in [darwin, linux, windows] {

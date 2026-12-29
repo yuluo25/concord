@@ -110,14 +110,16 @@ impl Entry {
                 self.timeouts += u64::from(reason == EndReason::Timeout);
             }
             Observation::Tcp { reading, .. } => {
-                if matches!(reading.status, Status::Measured | Status::Partial)
-                    && reading.delta.sent_bytes != Some(0)
+                if matches!(
+                    reading.status,
+                    Status::Measured | Status::Partial | Status::Inconsistent
+                ) && reading.delta.sent_bytes != Some(0)
                     && let Some(rtt) = reading.raw.and_then(|raw| raw.rtt)
                 {
                     self.samples += 1;
                     self.total_rtt_us += rtt.as_micros();
                 }
-                if reading.status == Status::Measured
+                if matches!(reading.status, Status::Measured | Status::Inconsistent)
                     && let (Some(sent), Some(resent)) =
                         (reading.delta.sent_bytes, reading.delta.retransmitted_bytes)
                 {

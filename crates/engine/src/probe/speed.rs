@@ -115,6 +115,8 @@ pub struct Report {
     pub jitter_ms: Option<f64>,
     pub download_bps: Option<f64>,
     pub upload_bps: Option<f64>,
+    pub tcp_sent_bytes: Option<u64>,
+    pub tcp_retransmitted_bytes: Option<u64>,
     pub retransmission: Option<f64>,
     pub retransmission_reason: Option<&'static str>,
     pub service_status: Option<u16>,
@@ -199,7 +201,12 @@ impl Trial {
         for _ in 0..CHECKS {
             self.report.attempts += 1;
             match endpoint
-                .send(Operation::Latency, &self.trust, &self.used)
+                .send(
+                    Operation::Latency,
+                    &self.trust,
+                    &self.used,
+                    &mut self.measurements,
+                )
                 .await
             {
                 Ok(answer) if answer.status >= 500 => failure = Some(Fault::Status),
@@ -220,7 +227,9 @@ impl Trial {
                     Operation::Upload(upload),
                     Operation::Download(slice - upload),
                 ] {
-                    let answer = endpoint.send(op, &self.trust, &self.used).await?;
+                    let answer = endpoint
+                        .send(op, &self.trust, &self.used, &mut self.measurements)
+                        .await?;
                     self.measurements.observe(op, answer);
                 }
             }
@@ -229,7 +238,12 @@ impl Trial {
             self.checking_service = true;
             let target = service.resolve(&path, self.request.family).await?;
             let answer = target
-                .send(Operation::Service, &self.trust, &self.used)
+                .send(
+                    Operation::Service,
+                    &self.trust,
+                    &self.used,
+                    &mut self.measurements,
+                )
                 .await?;
             self.report.service_status = Some(answer.status);
             self.report.service_ms = Some(answer.elapsed.as_secs_f64() * 1000.);

@@ -6694,6 +6694,22 @@
           ],
           "format": "double"
         },
+        "tcpSentBytes": {
+          "type": [
+            "integer",
+            "null"
+          ],
+          "format": "uint64",
+          "minimum": 0
+        },
+        "tcpRetransmittedBytes": {
+          "type": [
+            "integer",
+            "null"
+          ],
+          "format": "uint64",
+          "minimum": 0
+        },
         "retransmission": {
           "type": [
             "number",

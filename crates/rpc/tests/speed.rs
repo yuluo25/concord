@@ -61,7 +61,8 @@ impl Rig {
             })
             .collect();
         let profile = format!(
-            "mixed-port: {mixed}\nipv6: true\nproxies:\n{extra} - {{name: test, type: socks5, server: 127.0.0.1, port: {port}}}\n\
+            "mixed-port: {mixed}\nipv6: true\nhosts: {{speed.test: [192.0.2.1, '2001:db8::1']}}\n\
+            proxies:\n{extra} - {{name: test, type: socks5, server: 127.0.0.1, port: {port}}}\n\
             proxy-groups:\n - {{name: main, type: select, proxies: [DIRECT, test]}}\n\
             rules:\n - IP-CIDR,127.0.0.1/32,DIRECT,no-resolve\n - MATCH,REJECT\n"
         );
@@ -164,19 +165,24 @@ impl Rig {
             let mut line = String::new();
             stream.read_line(&mut line).await.unwrap();
             let mut length = 0;
+            let mut host = String::new();
             loop {
                 let mut header = String::new();
                 assert!(stream.read_line(&mut header).await.unwrap() > 0);
                 if header == "\r\n" {
                     break;
                 }
-                if let Some(n) = header.to_lowercase().strip_prefix("content-length: ") {
+                let header = header.to_ascii_lowercase();
+                if let Some(n) = header.strip_prefix("content-length: ") {
                     length = n.trim().parse().unwrap();
+                } else if let Some(name) = header.strip_prefix("host: ") {
+                    host = name.trim().to_string();
                 }
             }
             Request {
                 stream,
                 line,
+                host,
                 length,
             }
         })
@@ -204,6 +210,7 @@ impl Rig {
 struct Request {
     stream: BufReader<TcpStream>,
     line: String,
+    host: String,
     length: usize,
 }
 
@@ -229,6 +236,23 @@ impl Request {
         self.length
     }
 
+    async fn send_download(mut self) -> usize {
+        let size: usize = self
+            .line
+            .strip_prefix("GET /base/__down?bytes=")
+            .unwrap()
+            .strip_suffix(" HTTP/1.1\r\n")
+            .unwrap()
+            .parse()
+            .unwrap();
+        self.stream
+            .write_all(format!("HTTP/1.1 200 OK\r\nContent-Length: {size}\r\n\r\n").as_bytes())
+            .await
+            .unwrap();
+        self.stream.write_all(&vec![5; size]).await.unwrap();
+        size
+    }
+
     async fn closed(mut self) {
         let mut buf = [0; 1];
         let got = timeout(WAIT, self.stream.read(&mut buf)).await.unwrap();
@@ -241,6 +265,43 @@ fn params(deep: bool) -> Value {
         "proxy":"test", "family":"auto", "mode": if deep {"deep"} else {"quick"},
         "endpoint":HOST, "maxBytes":if deep {3_000_001} else {0}, "timeoutMs":20000
     })
+}
+
+fn assert_tcp_readings(result: &Value) {
+    let sent = result["tcpSentBytes"].as_u64();
+    let resent = result["tcpRetransmittedBytes"].as_u64();
+    let ratio = result["retransmission"].as_f64();
+    #[cfg(any(target_os = "macos", windows))]
+    assert!(sent.is_some() && resent.is_some(), "{result}");
+    if let (Some(sent), Some(resent)) = (sent, resent) {
+        assert!(sent > 0 && resent <= sent, "{result}");
+        if cfg!(any(target_os = "android", target_os = "linux")) {
+            let expected = resent as f64 / sent as f64;
+            assert!((ratio.unwrap() - expected).abs() <= f64::EPSILON);
+            assert!(result.get("retransmissionReason").is_none());
+        } else {
+            assert_eq!(ratio, None);
+            assert_eq!(result["retransmissionReason"], "uncalibrated");
+        }
+    } else {
+        assert!(result.get("tcpSentBytes").is_none());
+        assert!(result.get("tcpRetransmittedBytes").is_none());
+        assert_eq!(ratio, None);
+        assert!(result["retransmissionReason"].is_string());
+    }
+}
+
+#[test]
+fn a_legacy_speed_result_round_trips_without_new_counters() {
+    let old = json!({
+        "elapsedMs":42, "attempts":5, "samples":5, "usedBytes":0,
+        "downloadBytes":0, "uploadBytes":0, "shortSample":false, "epoch":1,
+        "version":2, "network":3, "family":"v4", "retransmission":0.0
+    });
+    let parsed: concord_proto::types::SpeedResult = serde_json::from_value(old.clone()).unwrap();
+    assert_eq!(parsed.tcp_sent_bytes, None);
+    assert_eq!(parsed.tcp_retransmitted_bytes, None);
+    assert_eq!(serde_json::to_value(parsed).unwrap(), old);
 }
 
 #[tokio::test]
@@ -261,7 +322,7 @@ async fn speed_probes_pin_the_node_without_changing_health_routing_or_passive_sa
     let health = rig.call("proxy.states", json!({})).await;
     let stamp = rig.engine.route_view().stamp;
     let mut request = params(true);
-    request["serviceUrl"] = json!("http://192.0.2.1:8080/service");
+    request["serviceUrl"] = json!("http://[2001:db8::1]:8080/service");
     let id = rig.send("probe.speed", request).await;
     rig.quick(false).await;
     let (mut up, mut down) = (0, 0);
@@ -269,24 +330,11 @@ async fn speed_probes_pin_the_node_without_changing_health_routing_or_passive_sa
         let mut req = rig.next(false).await;
         up += req.accept_upload().await;
         req.empty(204).await;
-        let mut req = rig.next(false).await;
-        let size: usize = req
-            .line
-            .strip_prefix("GET /base/__down?bytes=")
-            .unwrap()
-            .strip_suffix(" HTTP/1.1\r\n")
-            .unwrap()
-            .parse()
-            .unwrap();
-        down += size;
-        req.stream
-            .write_all(format!("HTTP/1.1 200 OK\r\nContent-Length: {size}\r\n\r\n").as_bytes())
-            .await
-            .unwrap();
-        req.stream.write_all(&vec![5; size]).await.unwrap();
+        down += rig.next(false).await.send_download().await;
     }
-    let req = rig.next(false).await;
+    let req = rig.next(true).await;
     assert_eq!(req.line, "HEAD /service HTTP/1.1\r\n");
+    assert_eq!(req.host, "[2001:db8::1]:8080");
     req.empty(403).await;
     let result = rig.result(id).await;
     assert!(result.get("error").is_none(), "{result}");
@@ -313,12 +361,9 @@ async fn speed_probes_pin_the_node_without_changing_health_routing_or_passive_sa
         assert!(result[field].as_f64().unwrap() > 0., "{result}");
     }
     assert!(result["jitterMs"].as_f64().unwrap() >= 0.);
-    #[cfg(not(any(target_os = "android", target_os = "linux")))]
-    assert!(result.get("retransmission").is_none());
-    if let Some(fraction) = result["retransmission"].as_f64() {
-        assert!((0.0..=1.0).contains(&fraction));
-    } else {
-        assert!(result["retransmissionReason"].is_string());
+    assert_tcp_readings(&result);
+    if let Some(sent) = result["tcpSentBytes"].as_u64() {
+        assert!(sent > up as u64);
     }
     assert_eq!(rig.call("quality.take", json!({})).await, passive);
     assert_eq!(rig.call("usage.take", json!({})).await, usage);
@@ -421,6 +466,8 @@ async fn quick_is_payload_free_and_never_falls_back_across_families_or_nodes() {
     let result = rig.call("probe.speed", query.clone()).await;
     assert_eq!(result["error"], "dns");
     assert_eq!(result["attempts"], 0);
+    assert!(result.get("tcpSentBytes").is_none());
+    assert!(result.get("tcpRetransmittedBytes").is_none());
     query["endpoint"] = json!("http://[2001:db8::1]:8080/base");
     query["serviceUrl"] = json!(HOST);
     let id = rig.send("probe.speed", query).await;
@@ -442,6 +489,30 @@ async fn quick_is_payload_free_and_never_falls_back_across_families_or_nodes() {
         let result = rig.call("probe.speed", query).await;
         assert_eq!(result["error"], "route");
         assert_eq!(result["attempts"], 0);
+    }
+    rig.close().await;
+}
+
+#[tokio::test]
+async fn the_same_dual_stack_target_is_measured_separately_over_each_requested_family() {
+    let mut rig = Rig::new().await;
+    for (family, v6) in [("v4", false), ("v6", true)] {
+        let mut query = params(false);
+        query["family"] = json!(family);
+        query["endpoint"] = json!("http://speed.test:8080/base/");
+        let id = rig.send("probe.speed", query).await;
+        for _ in 0..5 {
+            let request = rig.next(v6).await;
+            assert_eq!(request.line, "GET /base/__down?bytes=0 HTTP/1.1\r\n");
+            assert_eq!(request.host, "speed.test:8080");
+            request.empty(200).await;
+        }
+        let result = rig.result(id).await;
+        assert_eq!(result["family"], family);
+        assert_eq!(result["entryFamily"], "v4");
+        assert_eq!(result["samples"], 5);
+        assert_eq!(result["usedBytes"], 0);
+        assert_tcp_readings(&result);
     }
     rig.close().await;
 }
@@ -489,6 +560,49 @@ async fn failed_checks_keep_the_real_denominator_and_stop_before_sending_payload
     assert_eq!(result["samples"], 1);
     assert_eq!(result["attempts"], 2);
     assert_eq!(result["error"], "status");
+    assert_tcp_readings(&result);
+
+    let id = rig.send("probe.speed", params(true)).await;
+    rig.next(false).await.empty(403).await;
+    let result = rig.result(id).await;
+    assert_eq!(result["attempts"], 1);
+    assert_eq!(result["samples"], 0);
+    assert_eq!(result["error"], "status");
+    assert_eq!(result["usedBytes"], 0);
+    assert!(result.get("latencyMs").is_none());
+    assert!(result.get("jitterMs").is_none());
+    assert_tcp_readings(&result);
+    rig.close().await;
+}
+
+#[tokio::test]
+async fn a_failed_second_round_charges_the_upload_but_preserves_the_first_pair_of_rates() {
+    let mut rig = Rig::new().await;
+    let mut query = params(true);
+    query["maxBytes"] = json!(65536);
+    let id = rig.send("probe.speed", query).await;
+    rig.quick(false).await;
+    let mut request = rig.next(false).await;
+    let up = request.accept_upload().await;
+    request.empty(204).await;
+    let down = rig.next(false).await.send_download().await;
+    let mut request = rig.next(false).await;
+    let failed = request.accept_upload().await;
+    request.empty(503).await;
+    let result = rig.result(id).await;
+    assert_eq!(result["error"], "status");
+    assert_eq!(result["usedBytes"], up + down + failed);
+    assert!(up + down + failed < 65536);
+    assert_eq!(result["attempts"], 5);
+    assert_eq!(result["samples"], 5);
+    assert_eq!(result["shortSample"], true);
+    for (direction, size) in [("upload", up), ("download", down)] {
+        assert_eq!(result[format!("{direction}Bytes")], size);
+        let ms = result[format!("{direction}Ms")].as_f64().unwrap();
+        let rate = result[format!("{direction}Bps")].as_f64().unwrap();
+        assert!((rate * ms / 1000. - size as f64).abs() < 0.001, "{result}");
+    }
+    assert_tcp_readings(&result);
     rig.close().await;
 }
 
@@ -569,6 +683,33 @@ async fn an_oversize_body_is_refused_at_the_header_and_a_hung_peer_times_out() {
     assert_eq!(result["error"], "timeout");
     assert_eq!(result["attempts"], 1);
     assert!(result.get("latencyMs").is_none());
+    assert_tcp_readings(&result);
+    req.closed().await;
+    rig.close().await;
+}
+
+#[tokio::test]
+async fn the_deadline_keeps_completed_checks_without_counting_the_stalled_response() {
+    let mut rig = Rig::new().await;
+    let mut query = params(true);
+    query["timeoutMs"] = json!(1000);
+    let id = rig.send("probe.speed", query).await;
+    for _ in 0..3 {
+        rig.next(false).await.empty(200).await;
+    }
+    let mut req = rig.next(false).await;
+    req.stream
+        .write_all(b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n")
+        .await
+        .unwrap();
+    let result = rig.result(id).await;
+    assert_eq!(result["error"], "timeout");
+    assert_eq!(result["attempts"], 4);
+    assert_eq!(result["samples"], 3);
+    assert!(result["latencyMs"].is_number());
+    assert!(result["jitterMs"].is_number());
+    assert_eq!(result["usedBytes"], 0);
+    assert_tcp_readings(&result);
     req.closed().await;
     rig.close().await;
 }

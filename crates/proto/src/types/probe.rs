@@ -60,6 +60,10 @@ dto! {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         pub upload_bps: Option<f64>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
+        pub tcp_sent_bytes: Option<u64>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        pub tcp_retransmitted_bytes: Option<u64>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
         pub retransmission: Option<f64>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         pub retransmission_reason: Option<String>,

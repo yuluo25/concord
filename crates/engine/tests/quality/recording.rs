@@ -43,6 +43,48 @@ fn transport<'a>(batch: &'a Batch, name: &str) -> &'a Entry {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn dialing_a_proxy_via_direct_keeps_its_tcp_counters_on_the_proxy() {
+    let direct = tcp_echo().await;
+    let proxied = tcp_echo().await;
+    let proxy = Proxy::listen().await;
+    let rig = Rig::new(&format!(
+        "proxies:
+  - {{name: edge, type: socks5, server: 127.0.0.1, port: {}, dialer-proxy: DIRECT}}
+rules: ['DST-PORT,{},DIRECT', 'MATCH,edge']\n",
+        proxy.port,
+        direct.port(),
+    ))
+    .await;
+    enable(&rig);
+    let _local = rig.connect(direct).await;
+    let _remote = rig.connect(proxied).await;
+    let batch = take(&rig);
+    assert_eq!(*lock(&proxy.targets), [proxied.port()]);
+    let edge = transport(&batch, "edge");
+    assert!(!edge.direct);
+    let (mut direct_opens, mut proxy_opens, mut direct_sent) = (0, 0, 0);
+    for row in &batch.entries {
+        assert!(!row.app && !row.service);
+        if row.direct {
+            assert_eq!(&*row.label, "DIRECT");
+            assert_eq!(row.peer, None);
+            assert_ne!(row.node, edge.node);
+            direct_opens += row.established;
+            direct_sent += row.sent_bytes;
+        } else {
+            assert_eq!(row.node, edge.node);
+            proxy_opens += row.established;
+        }
+    }
+    assert_eq!((direct_opens, proxy_opens), (1, 1));
+    if edge.sent_bytes != 0 {
+        assert!(edge.sent_bytes > PAYLOAD.len() as u64);
+        assert!(direct_sent >= PAYLOAD.len() as u64);
+    }
+    rig.engine.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn recording_keeps_distinct_nodes_on_the_same_peer_and_only_measures_the_actual_entry() {
     let echo = tcp_echo().await;
     let a = Proxy::listen().await;

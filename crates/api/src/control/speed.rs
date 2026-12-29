@@ -42,6 +42,8 @@ impl Control {
             jitter_ms: report.jitter_ms,
             download_bps: report.download_bps,
             upload_bps: report.upload_bps,
+            tcp_sent_bytes: report.tcp_sent_bytes,
+            tcp_retransmitted_bytes: report.tcp_retransmitted_bytes,
             retransmission: report.retransmission,
             retransmission_reason: report.retransmission_reason.map(str::to_owned),
             service_status: report.service_status,

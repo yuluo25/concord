@@ -263,6 +263,12 @@ impl Observer {
     }
 
     pub(super) fn set_via(&self) {
-        self.update(|progress| progress.via = Some(self.entry));
+        self.update(|progress| {
+            if progress.exit.is_some_and(|exit| exit.kind.is_direct()) {
+                progress.exit = Some(self.entry);
+            } else {
+                progress.via = Some(self.entry);
+            }
+        });
     }
 }

@@ -129,6 +129,79 @@ fn match_exact_process_and_dns_suffix_without_looking_up_or_retaining_names() {
 }
 
 #[test]
+fn hiding_both_focus_filters_keeps_every_connection_in_the_same_node_group() {
+    let settings = Settings {
+        app: String::new(),
+        service: String::new(),
+        ..settings()
+    };
+    let mut flow = crate::tcp::inner_flow(
+        &Address::Domain("api.service.test".into(), 443),
+        Network::Tcp,
+        None,
+    );
+    flow.process = Some(Arc::new(ProcessInfo {
+        name: "sampleapp".into(),
+        path: String::new(),
+        uid: None,
+    }));
+    let recorder = Recorder::new(settings, NonZeroUsize::new(4).unwrap());
+    recorder.start_period(1);
+    let node = name(&recorder, 1);
+    let mut live = lock(&recorder.live);
+    for _ in 0..2 {
+        let matches = recorder.settings.matches(&flow);
+        live.observe(established(node), matches, 1234, 4);
+        live.observe(tcp(node, false, 100, 2), matches, 1234, 4);
+        flow.process = None;
+        flow.host = None;
+    }
+    drop(live);
+    let batch = recorder.take(100, &Wire, || {}).unwrap();
+    assert_eq!(batch.entries.len(), 2);
+    let rows = &batch.entries;
+    assert!(rows.iter().all(|row| !row.app && !row.service));
+    assert_eq!(rows[0].established, 2);
+    assert_eq!((rows[1].samples, rows[1].sent_bytes), (2, 200));
+    assert_eq!(rows[1].retransmitted_bytes, 4);
+}
+
+#[tokio::test]
+async fn a_pool_carrying_probes_keeps_logical_opens_but_no_passive_sender_samples() {
+    use concord_platform::{NativePlatform, Platform};
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+    let monitor = Monitor::default();
+    monitor.configure(settings(), NonZeroUsize::new(8).unwrap());
+    let session = monitor.session.load_full().unwrap();
+    let flow = crate::quality::Flow::new(
+        &session,
+        1,
+        InboundKind::Socks5,
+        crate::quality::Source::User,
+    );
+    flow.attempt();
+    let platform: Arc<dyn Platform> = Arc::new(NativePlatform::new());
+    let pooled = flow.observer(&info(), None, &platform).unwrap().shared();
+    let (mut stream, mut peer) = concord_test_support::tcp_pair().await;
+    let ticket = pooled.connected(&stream, stream.peer_addr().ok());
+    flow.established();
+    stream.write_all(b"mixed").await.unwrap();
+    peer.read_exact(&mut [0; 5]).await.unwrap();
+    drop(ticket);
+    flow.ended(EndReason::Finished);
+    let recorder = session.recorder.as_ref().unwrap();
+    let batch = recorder.take(100, &Wire, || {}).unwrap();
+    assert_eq!(batch.entries.len(), 1);
+    let row = &batch.entries[0];
+    assert_eq!(row.established, 1);
+    assert_eq!(row.missing, Missing::Shared);
+    assert_eq!(row.rtt_us(), None);
+    assert_eq!((row.sent_bytes, row.retransmitted_bytes), (0, 0));
+    assert!(!row.calibrated());
+}
+
+#[test]
 fn node_and_peer_tokens_are_local_and_labels_fall_back_on_endpoint_or_credential_text() {
     let outbound = info();
     let peer = "192.0.2.10:81".parse().unwrap();
@@ -348,6 +421,64 @@ fn count_retries_once_and_keep_shared_bytes_out_of_exclusive_samples() {
     assert_eq!(rows[3].missing, Missing::Shared);
     assert_eq!(rows[4].missing, Missing::Read(Status::Idle));
     assert_eq!(rows[4].rtt_us(), None);
+}
+
+#[test]
+fn unpaired_sender_counters_do_not_become_zero_retransmission_rates() {
+    let recorder = recorder(8);
+    let node = name(&recorder, 1);
+    let mut previous = Some(TcpInfo::default());
+    let mut live = lock(&recorder.live);
+    let mut add = |raw| {
+        let reading = Reading::next(&mut previous, raw);
+        live.observe(
+            Observation::Tcp {
+                socket: 1,
+                entry: node,
+                peer: None,
+                ipv6: None,
+                owner: Some((1, 1)),
+                reading,
+            },
+            Matches::default(),
+            1000,
+            8,
+        );
+    };
+    let full = |sent, resent| TcpInfo {
+        sent_bytes: Some(sent),
+        retransmitted_bytes: Some(resent),
+        rtt: Some(Duration::from_millis(16)),
+        ..Default::default()
+    };
+    add(Ok(full(100, 0)));
+    add(Ok(full(100, 9)));
+    add(Ok(full(200, 10)));
+    add(Err(std::io::ErrorKind::Unsupported.into()));
+    add(Ok(full(500, 20)));
+    add(Ok(full(700, 0)));
+    drop(live);
+    let batch = recorder.take(100, &Wire, || {}).unwrap();
+    let rows = &batch.entries;
+    assert_eq!(rows.len(), 6);
+    assert_eq!(rows[0].missing, Missing::Read(Status::Partial));
+    assert_eq!(rows[1].missing, Missing::Read(Status::Inconsistent));
+    assert_eq!((rows[1].sent_bytes, rows[1].retransmitted_bytes), (0, 9));
+    assert_eq!(rows[1].rtt_us(), None);
+    assert_eq!((rows[2].sent_bytes, rows[2].retransmitted_bytes), (100, 1));
+    assert_eq!(rows[2].calibrated(), crate::quality::CALIBRATED);
+    assert_eq!(rows[3].missing, Missing::Read(Status::Unsupported));
+    assert_eq!(rows[4].missing, Missing::Read(Status::Rebased));
+    assert_eq!(rows[5].missing, Missing::Read(Status::Reset));
+    for (index, row) in rows.iter().enumerate() {
+        if index != 2 {
+            assert!(!row.calibrated());
+        }
+        if index >= 3 {
+            assert_eq!(row.rtt_us(), None);
+            assert_eq!(row.sent_bytes, 0);
+        }
+    }
 }
 
 #[test]

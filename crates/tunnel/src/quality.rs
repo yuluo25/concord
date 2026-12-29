@@ -140,7 +140,7 @@ impl crate::ConnTable {
         if let Some(session) = self.quality.session.load_full()
             && let Some(recorder) = &session.recorder
         {
-            return recorder.take(room, wire, || session.sample(false));
+            return recorder.take(room, wire, || session.sample());
         }
         let empty = Batch::default();
         (wire.batch(&empty) <= room).then(|| Arc::new(empty))
@@ -157,11 +157,11 @@ impl crate::ConnTable {
 
 impl Monitor {
     pub(crate) fn start(&self, capacity: NonZeroUsize) {
-        Self::retire(self.session.swap(Some(Session::new(capacity))));
+        self.replace(Some(Session::new(capacity)));
     }
 
     pub(crate) fn stop(&self) {
-        Self::retire(self.session.swap(None));
+        self.replace(None);
     }
 
     fn configure(&self, settings: Settings, capacity: NonZeroUsize) {
@@ -174,35 +174,21 @@ impl Monitor {
         }
         let recorder = Recorder::new(settings, capacity);
         let next = Session::with_recorder(capacity, Some(Arc::new(recorder)));
-        Self::retire(self.session.swap(Some(next)));
+        self.replace(Some(next));
     }
 
     pub(crate) fn network_changed(&self) {
-        if let Some(session) = self.session.load_full()
-            && session.recorder.is_some()
-        {
-            session.sample(true);
-        }
-        let old = self.session.rcu(|active| {
-            active
-                .as_ref()
-                .map(|s| Session::with_recorder(s.capacity, s.recorder.clone()))
+        self.session.rcu(|active| {
+            active.as_ref().map(|s| {
+                s.retire(s.recorder.is_some());
+                Session::with_recorder(s.capacity, s.recorder.clone())
+            })
         });
-        Self::retire(old);
     }
 
-    fn retire(previous: Option<Arc<Session>>) {
-        let Some(session) = previous else {
-            return;
-        };
-        let sockets = {
-            let mut active = lock(&session.active);
-            active.retired = true;
-            std::mem::take(&mut active.sockets)
-        };
-        // A snapshot can hold both the old session and copies of its slots.
-        for slot in sockets.into_values() {
-            lock(&slot).take();
+    fn replace(&self, next: Option<Arc<Session>>) {
+        if let Some(previous) = self.session.swap(next) {
+            previous.retire(false);
         }
     }
 
@@ -325,20 +311,36 @@ impl Session {
         });
     }
 
-    fn sample(&self, closing: bool) {
+    fn retire(&self, final_sample: bool) {
+        let sockets = {
+            let mut active = lock(&self.active);
+            active.retired = true;
+            std::mem::take(&mut active.sockets)
+        };
+        // The last stream guard and a network change must claim the same slot.
+        for slot in sockets.into_values() {
+            if let Some(open) = lock(&slot).take()
+                && final_sample
+            {
+                open.finish(self);
+            }
+        }
+    }
+
+    fn sample(&self) {
         let slots: Vec<_> = lock(&self.active).sockets.values().cloned().collect();
         for slot in &slots {
             if let Some(open) = lock(slot).as_mut()
-                && (closing || open.due())
+                && open.due()
             {
-                let reading = open.read(self, closing);
+                let reading = open.read(self, false);
                 open.endpoint.report(self, reading);
             }
         }
     }
 
     fn snapshot(&self) -> Snapshot {
-        self.sample(false);
+        self.sample();
         let journal = lock(&self.journal);
         let active = lock(&self.active).sockets.len();
         Snapshot {
@@ -389,6 +391,9 @@ impl Observer {
 impl TcpObserver for Observer {
     fn via(&self, info: &OutboundInfo, provider: Option<&str>) -> Option<Arc<dyn TcpObserver>> {
         let session = self.session.upgrade()?;
+        if info.kind.is_direct() && !self.entry.kind.is_direct() {
+            return Some(Arc::new(self.clone()));
+        }
         let mut next = self.clone();
         next.entry = session.node(next.entry.config, info, provider);
         next.set_via();
@@ -409,6 +414,9 @@ impl TcpObserver for Observer {
         peer: Option<std::net::SocketAddr>,
     ) -> Option<Arc<dyn Send + Sync>> {
         let session = self.session.upgrade()?;
+        if self.owner.is_none() && session.recorder.is_some() {
+            return None;
+        }
         let socket = session.next_id();
         let endpoint = Endpoint {
             socket,
@@ -486,11 +494,9 @@ impl Drop for Ticket {
             return;
         };
         if let Some(slot) = self.slot.upgrade()
-            && let Some(mut open) = lock(&slot).take()
+            && let Some(open) = lock(&slot).take()
         {
-            let reading = open.read(&session, true);
-            drop(open.socket);
-            open.endpoint.report(&session, reading);
+            open.finish(&session);
         }
         lock(&session.active).sockets.remove(&self.socket);
     }
@@ -529,6 +535,12 @@ struct Open {
 }
 
 impl Open {
+    fn finish(mut self, session: &Session) {
+        let reading = self.read(session, true);
+        drop(self.socket);
+        self.endpoint.report(session, reading);
+    }
+
     fn due(&self) -> bool {
         self.last
             .is_none_or(|t| t.elapsed() >= crate::table::REPORT_INTERVAL)
