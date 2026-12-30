@@ -177,3 +177,77 @@ fn mixed_missing_or_inconsistent_counters_never_report_a_partial_pair() {
         assert_eq!(report.retransmission_reason, Some(reason));
     }
 }
+
+#[test]
+fn fresh_tail_and_reused_jitter_measure_different_things() {
+    let measurements = Measurements {
+        latency: vec![1., 3., 2., 5., 6., 8., 7., 4., 70., 5000.],
+        reused: Timings {
+            attempts: 5,
+            times: vec![20., 150., 10., 40.],
+            error: Some(Fault::Timeout),
+        },
+        during_upload: Timings {
+            attempts: 1,
+            times: vec![200.],
+            ..Default::default()
+        },
+        during_download: Timings {
+            attempts: 1,
+            error: Some(Fault::Connect),
+            ..Default::default()
+        },
+        ..Default::default()
+    };
+    let mut report = Report {
+        attempts: 10,
+        ..Default::default()
+    };
+    measurements.finish(&mut report, true);
+    assert_eq!(report.latency_ms, Some(5.5));
+    assert_eq!(report.jitter_ms, Some(64.5));
+    let detail = report.breakdown;
+    assert_eq!(detail.slowest_ms, Some(5000.));
+    assert_eq!(detail.reused.samples, 4);
+    assert_eq!(detail.reused.attempts, 5);
+    assert_eq!(detail.reused.median_ms, Some(30.));
+    assert_eq!(detail.reused.error, Some(Fault::Timeout));
+    assert_eq!(detail.idle_jitter_ms, Some(100.));
+    assert_eq!(detail.during_upload.median_ms, Some(200.));
+    assert_eq!(detail.during_download.median_ms, None);
+    assert_eq!(detail.during_download.error, Some(Fault::Connect));
+    assert_eq!(detail.request_error, None);
+    assert!(!report.short_sample);
+}
+
+#[test]
+fn missing_socket_counts_preserve_only_paired_subtotals_and_their_coverage() {
+    let report = readings([Some(observation(1000, 0)), None, Some(observation(500, 12))]);
+    assert_eq!(report.retransmission, None);
+    assert_eq!(report.tcp_sent_bytes, None);
+    assert_eq!(report.tcp_retransmitted_bytes, None);
+    assert_eq!(report.breakdown.tcp_connections, 3);
+    assert_eq!(report.breakdown.tcp_samples, 2);
+    assert_eq!(report.breakdown.sampled_sent_bytes, Some(1500));
+    assert_eq!(report.breakdown.sampled_retransmitted_bytes, Some(12));
+    let none = readings([None]).breakdown;
+    assert_eq!(none.tcp_connections, 1);
+    assert_eq!(none.tcp_samples, 0);
+    assert_eq!(none.sampled_retransmitted_bytes, None);
+}
+
+#[test]
+fn no_success_in_one_direction_is_not_a_short_sample_in_the_other() {
+    let mut report = Report {
+        error: Some(Fault::Timeout),
+        ..Default::default()
+    };
+    report.breakdown.upload.attempts = 1;
+    let mut measurements = Measurements::default();
+    measurements.downloads.observe(512, Duration::from_secs(2));
+    measurements.finish(&mut report, true);
+    assert_eq!(report.breakdown.upload.error, Some(Fault::Timeout));
+    assert_eq!(report.download_bps, Some(256.));
+    assert_eq!(report.upload_bps, None);
+    assert!(!report.short_sample);
+}

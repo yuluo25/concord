@@ -6590,6 +6590,16 @@
     "SpeedResult": {
       "type": "object",
       "properties": {
+        "breakdown": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/SpeedBreakdown"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
         "elapsedMs": {
           "type": "integer",
           "format": "uint64",
@@ -6764,6 +6774,113 @@
         "version",
         "network",
         "family"
+      ]
+    },
+    "SpeedBreakdown": {
+      "type": "object",
+      "properties": {
+        "requestError": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "slowestMs": {
+          "type": [
+            "number",
+            "null"
+          ],
+          "format": "double"
+        },
+        "idleJitterMs": {
+          "type": [
+            "number",
+            "null"
+          ],
+          "format": "double"
+        },
+        "reused": {
+          "$ref": "#/$defs/SpeedPhase"
+        },
+        "duringUpload": {
+          "$ref": "#/$defs/SpeedPhase"
+        },
+        "duringDownload": {
+          "$ref": "#/$defs/SpeedPhase"
+        },
+        "upload": {
+          "$ref": "#/$defs/SpeedPhase"
+        },
+        "download": {
+          "$ref": "#/$defs/SpeedPhase"
+        },
+        "tcpConnections": {
+          "type": "integer",
+          "format": "uint32",
+          "minimum": 0
+        },
+        "tcpSamples": {
+          "type": "integer",
+          "format": "uint32",
+          "minimum": 0
+        },
+        "sampledSentBytes": {
+          "type": [
+            "integer",
+            "null"
+          ],
+          "format": "uint64",
+          "minimum": 0
+        },
+        "sampledRetransmittedBytes": {
+          "type": [
+            "integer",
+            "null"
+          ],
+          "format": "uint64",
+          "minimum": 0
+        }
+      },
+      "required": [
+        "reused",
+        "duringUpload",
+        "duringDownload",
+        "upload",
+        "download",
+        "tcpConnections",
+        "tcpSamples"
+      ]
+    },
+    "SpeedPhase": {
+      "type": "object",
+      "properties": {
+        "attempts": {
+          "type": "integer",
+          "format": "uint32",
+          "minimum": 0
+        },
+        "samples": {
+          "type": "integer",
+          "format": "uint32",
+          "minimum": 0
+        },
+        "error": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "medianMs": {
+          "type": [
+            "number",
+            "null"
+          ],
+          "format": "double"
+        }
+      },
+      "required": [
+        "attempts",
+        "samples"
       ]
     },
     "MitmCertificate": {

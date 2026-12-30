@@ -20,6 +20,8 @@ use tokio::net::{TcpListener, TcpStream};
 use tokio::task::JoinHandle;
 use tokio::time::timeout;
 
+#[path = "speed/phases.rs"]
+mod phases;
 mod support;
 use support::MemoryChannel;
 
@@ -160,7 +162,10 @@ impl Rig {
     }
 
     async fn next(&self, v6: bool) -> Request {
-        let mut stream = self.peer(v6).await;
+        Self::read(self.peer(v6).await).await
+    }
+
+    async fn read(mut stream: BufReader<TcpStream>) -> Request {
         timeout(WAIT, async {
             let mut line = String::new();
             stream.read_line(&mut line).await.unwrap();
@@ -190,8 +195,8 @@ impl Rig {
         .unwrap()
     }
 
-    async fn quick(&self, v6: bool) {
-        for _ in 0..5 {
+    async fn checks(&self, v6: bool, count: u32) {
+        for _ in 0..count {
             let request = self.next(v6).await;
             assert_eq!(request.line, "GET /base/__down?bytes=0 HTTP/1.1\r\n");
             request.empty(200).await;
@@ -200,7 +205,7 @@ impl Rig {
 
     async fn first_upload(&mut self) -> (u64, Request) {
         let id = self.send("probe.speed", params(true)).await;
-        self.quick(false).await;
+        self.checks(false, 10).await;
         let mut request = self.next(false).await;
         request.accept_upload().await;
         (id, request)
@@ -324,7 +329,7 @@ async fn speed_probes_pin_the_node_without_changing_health_routing_or_passive_sa
     let mut request = params(true);
     request["serviceUrl"] = json!("http://[2001:db8::1]:8080/service");
     let id = rig.send("probe.speed", request).await;
-    rig.quick(false).await;
+    rig.checks(false, 10).await;
     let (mut up, mut down) = (0, 0);
     for _ in 0..3 {
         let mut req = rig.next(false).await;
@@ -340,8 +345,16 @@ async fn speed_probes_pin_the_node_without_changing_health_routing_or_passive_sa
     assert!(result.get("error").is_none(), "{result}");
     assert_eq!(result["family"], "v4");
     assert_eq!(result["entryFamily"], "v4");
-    assert_eq!(result["attempts"], 5);
-    assert_eq!(result["samples"], 5);
+    assert_eq!(result["attempts"], 10);
+    assert_eq!(result["samples"], 10);
+    let detail = &result["breakdown"];
+    assert_eq!(detail["tcpConnections"], 16);
+    assert_eq!(detail["reused"]["attempts"], 0);
+    assert_eq!(detail["duringUpload"]["attempts"], 0);
+    assert_eq!(detail["duringDownload"]["attempts"], 0);
+    assert_eq!(detail["upload"], json!({"attempts":3, "samples":3}));
+    assert_eq!(detail["download"], json!({"attempts":3, "samples":3}));
+    assert!(detail["slowestMs"].as_f64().unwrap() >= result["latencyMs"].as_f64().unwrap());
     assert_eq!(result["serviceStatus"], 403);
     assert_eq!(result["epoch"], stamp.epoch);
     assert_eq!(result["version"], stamp.version);
@@ -422,7 +435,7 @@ async fn a_hundred_quick_probes_leave_the_active_group_and_regular_traffic_untou
             pending.insert(rig.send("probe.speed", query).await);
         }
         for _ in 0..4 {
-            rig.quick(false).await;
+            rig.checks(false, 5).await;
         }
         while !pending.is_empty() {
             let frame = timeout(WAIT, rig.host.recv()).await.unwrap().unwrap();
@@ -471,7 +484,7 @@ async fn quick_is_payload_free_and_never_falls_back_across_families_or_nodes() {
     query["endpoint"] = json!("http://[2001:db8::1]:8080/base");
     query["serviceUrl"] = json!(HOST);
     let id = rig.send("probe.speed", query).await;
-    rig.quick(true).await;
+    rig.checks(true, 5).await;
     let result = rig.result(id).await;
     assert!(result.get("error").is_none(), "{result}");
     assert_eq!(result["family"], "v6");
@@ -539,9 +552,9 @@ async fn cancels_a_running_transfer_and_releases_its_slot_without_a_background_d
 }
 
 #[tokio::test]
-async fn failed_checks_keep_the_real_denominator_and_stop_before_sending_payload() {
+async fn failed_checks_keep_the_real_denominator_and_refusal_blocks_payload() {
     let mut rig = Rig::new().await;
-    let id = rig.send("probe.speed", params(true)).await;
+    let id = rig.send("probe.speed", params(false)).await;
     for status in [502, 200, 502, 200, 502] {
         rig.next(false).await.empty(status).await;
     }
@@ -576,12 +589,12 @@ async fn failed_checks_keep_the_real_denominator_and_stop_before_sending_payload
 }
 
 #[tokio::test]
-async fn a_failed_second_round_charges_the_upload_but_preserves_the_first_pair_of_rates() {
+async fn a_failed_second_round_is_charged_and_the_other_transfers_continue() {
     let mut rig = Rig::new().await;
     let mut query = params(true);
     query["maxBytes"] = json!(65536);
     let id = rig.send("probe.speed", query).await;
-    rig.quick(false).await;
+    rig.checks(false, 10).await;
     let mut request = rig.next(false).await;
     let up = request.accept_upload().await;
     request.empty(204).await;
@@ -589,18 +602,33 @@ async fn a_failed_second_round_charges_the_upload_but_preserves_the_first_pair_o
     let mut request = rig.next(false).await;
     let failed = request.accept_upload().await;
     request.empty(503).await;
+    let second = rig.next(false).await.send_download().await;
+    let mut request = rig.next(false).await;
+    let last = request.accept_upload().await;
+    request.empty(200).await;
+    let third = rig.next(false).await.send_download().await;
     let result = rig.result(id).await;
     assert_eq!(result["error"], "status");
-    assert_eq!(result["usedBytes"], up + down + failed);
-    assert!(up + down + failed < 65536);
-    assert_eq!(result["attempts"], 5);
-    assert_eq!(result["samples"], 5);
+    assert_eq!(result["usedBytes"], 65536);
+    assert_eq!(
+        result["usedBytes"],
+        up + down + failed + second + last + third
+    );
+    assert!(up < failed && failed < last);
+    assert!(down < second && second < third);
+    assert_eq!(result["attempts"], 10);
+    assert_eq!(result["samples"], 10);
     assert_eq!(result["shortSample"], true);
-    for (direction, size) in [("upload", up), ("download", down)] {
+    assert_eq!(
+        result["breakdown"]["upload"],
+        json!({"samples":2,"attempts":3,"error":"status"})
+    );
+    assert_eq!(result["breakdown"]["download"]["samples"], 3);
+    assert!(result["breakdown"].get("requestError").is_none());
+    for (direction, size) in [("upload", up + last), ("download", down + second + third)] {
         assert_eq!(result[format!("{direction}Bytes")], size);
-        let ms = result[format!("{direction}Ms")].as_f64().unwrap();
-        let rate = result[format!("{direction}Bps")].as_f64().unwrap();
-        assert!((rate * ms / 1000. - size as f64).abs() < 0.001, "{result}");
+        assert!(result[format!("{direction}Ms")].as_f64().unwrap() > 0.);
+        assert!(result[format!("{direction}Bps")].as_f64().unwrap() > 0.);
     }
     assert_tcp_readings(&result);
     rig.close().await;
@@ -618,9 +646,15 @@ async fn unconfirmed_uploads_and_short_downloads_consume_budget_but_yield_no_rat
         )
         .await
         .unwrap();
+    let mut downloads = 0;
+    for _ in 0..3 {
+        downloads += rig.next(false).await.send_download().await;
+    }
     let result = rig.result(id).await;
     assert_eq!(result["error"], "status");
-    assert_eq!(result["usedBytes"], size);
+    assert_eq!(result["usedBytes"], size + downloads);
+    assert_eq!(result["downloadBytes"], downloads);
+    assert_eq!(result["breakdown"]["upload"]["attempts"], 1);
     assert_eq!(result["uploadBytes"], 0);
     assert!(result.get("uploadBps").is_none());
     upload.closed().await;
@@ -634,10 +668,19 @@ async fn unconfirmed_uploads_and_short_downloads_consume_budget_but_yield_no_rat
         .write_all(b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n5\r\nhello\r\n0\r\n\r\n")
         .await
         .unwrap();
+    let mut confirmed = size;
+    for _ in 0..2 {
+        let mut request = rig.next(false).await;
+        confirmed += request.accept_upload().await;
+        request.empty(204).await;
+        rig.next(false).await.empty(200).await;
+    }
     let result = rig.result(id).await;
     assert_eq!(result["error"], "incomplete");
-    assert_eq!(result["uploadBytes"], size);
-    assert_eq!(result["usedBytes"], size + 5);
+    assert_eq!(result["uploadBytes"], confirmed);
+    assert_eq!(result["usedBytes"], confirmed + 5);
+    assert_eq!(result["breakdown"]["download"]["samples"], 0);
+    assert_eq!(result["breakdown"]["download"]["attempts"], 3);
     assert_eq!(result["downloadBytes"], 0);
     assert!(result.get("downloadBps").is_none());
     download.closed().await;

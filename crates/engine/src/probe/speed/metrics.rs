@@ -4,14 +4,72 @@ use std::time::Duration;
 use concord_common::IpVersion;
 use concord_tunnel::quality::{ProbeSample, Source, Summary};
 
-use super::Report;
 use super::exchange::{Answer, Operation};
+use super::{Fault, Report};
 
 const LARGE_ENOUGH: Duration = Duration::from_secs(1);
 
 #[derive(Default)]
+pub struct Breakdown {
+    pub request_error: Option<Fault>,
+    pub slowest_ms: Option<f64>,
+    pub idle_jitter_ms: Option<f64>,
+    pub reused: Phase,
+    pub during_upload: Phase,
+    pub during_download: Phase,
+    pub upload: Phase,
+    pub download: Phase,
+    pub tcp_connections: u32,
+    pub tcp_samples: u32,
+    pub sampled_sent_bytes: Option<u64>,
+    pub sampled_retransmitted_bytes: Option<u64>,
+}
+
+#[derive(Default)]
+pub struct Phase {
+    pub attempts: u32,
+    pub samples: u32,
+    pub error: Option<Fault>,
+    pub median_ms: Option<f64>,
+}
+
+#[derive(Default)]
+pub(super) struct Timings {
+    pub attempts: u32,
+    pub error: Option<Fault>,
+    pub times: Vec<f64>,
+}
+
+impl Timings {
+    fn jitter(&self) -> Option<f64> {
+        let count = self.times.len();
+        (count >= 2).then(|| {
+            self.times
+                .windows(2)
+                .map(|pair| (pair[1] - pair[0]).abs())
+                .sum::<f64>()
+                / (count - 1) as f64
+        })
+    }
+
+    fn finish(mut self, error: Option<Fault>) -> Phase {
+        Phase {
+            attempts: self.attempts,
+            samples: self.times.len() as u32,
+            median_ms: median(&mut self.times),
+            error: self
+                .error
+                .or(error.filter(|_| self.attempts as usize > self.times.len())),
+        }
+    }
+}
+
+#[derive(Default)]
 pub(super) struct Measurements {
-    latency: Vec<f64>,
+    pub reused: Timings,
+    pub during_upload: Timings,
+    pub during_download: Timings,
+    pub latency: Vec<f64>,
     downloads: Transfers,
     uploads: Transfers,
     family: Option<IpVersion>,
@@ -26,34 +84,17 @@ fn observe_family(previous: &mut Option<IpVersion>, family: IpVersion) {
     });
 }
 
-pub(super) struct SocketReading<'a> {
-    measurements: &'a mut Measurements,
-    sample: Option<ProbeSample>,
-}
-
-impl Drop for SocketReading<'_> {
-    fn drop(&mut self) {
-        let Some(sample) = self.sample.take() else {
-            return;
-        };
+impl Measurements {
+    pub(super) fn connected(&mut self, sample: ProbeSample) {
         let family = match sample.target_ip {
             Some(IpAddr::V4(_)) => IpVersion::Ipv4,
             Some(IpAddr::V6(_)) => IpVersion::Ipv6,
             None => IpVersion::Dual,
         };
         let (entry, summary) = sample.finish();
-        observe_family(&mut self.measurements.family, family);
-        observe_family(&mut self.measurements.entry, entry);
-        self.measurements.sender.add(summary);
-    }
-}
-
-impl Measurements {
-    pub(super) fn connected(&mut self, sample: ProbeSample) -> SocketReading<'_> {
-        SocketReading {
-            measurements: self,
-            sample: Some(sample),
-        }
+        observe_family(&mut self.family, family);
+        observe_family(&mut self.entry, entry);
+        self.sender.add(summary);
     }
 
     pub(super) fn observe(&mut self, op: Operation, answer: Answer) {
@@ -80,12 +121,25 @@ impl Measurements {
             let rank = (self.latency.len() * 9).div_ceil(10);
             report.jitter_ms = self.latency.get(rank - 1).map(|p90| p90 - p50);
         }
+        let detail = &mut report.breakdown;
+        detail.slowest_ms = self.latency.last().copied();
+        if report.attempts > report.samples && detail.request_error.is_none() {
+            detail.request_error = report.error;
+        }
+        detail.idle_jitter_ms = self.reused.jitter();
+        detail.reused = self.reused.finish(report.error);
+        detail.during_upload = self.during_upload.finish(report.error);
+        detail.during_download = self.during_download.finish(report.error);
+        for phase in [&mut detail.upload, &mut detail.download] {
+            if phase.attempts > phase.samples && phase.error.is_none() {
+                phase.error = report.error;
+            }
+        }
         report.download_bytes = self.downloads.bytes;
         report.upload_bytes = self.uploads.bytes;
         report.download_bps = median(&mut self.downloads.rates);
         report.upload_bps = median(&mut self.uploads.rates);
-        report.short_sample = deep
-            && (self.downloads.duration < LARGE_ENOUGH || self.uploads.duration < LARGE_ENOUGH);
+        report.short_sample = deep && (self.downloads.short() || self.uploads.short());
         self.sender.finish(report);
     }
 }
@@ -98,6 +152,10 @@ struct Transfers {
 }
 
 impl Transfers {
+    fn short(&self) -> bool {
+        self.bytes > 0 && self.duration < LARGE_ENOUGH
+    }
+
     fn elapsed_ms(&self) -> Option<f64> {
         (!self.duration.is_zero()).then_some(self.duration.as_secs_f64() * 1000.)
     }
@@ -124,6 +182,8 @@ fn median(samples: &mut [f64]) -> Option<f64> {
 
 #[derive(Default)]
 struct Sender {
+    connections: u32,
+    samples: u32,
     sent: u64,
     resent: u64,
     uncalibrated: bool,
@@ -132,6 +192,7 @@ struct Sender {
 
 impl Sender {
     fn add(&mut self, summary: Option<Summary>) {
+        self.connections += 1;
         let Some(summary) = summary else {
             self.reason = Some("unavailable");
             return;
@@ -153,6 +214,7 @@ impl Sender {
                 self.reason = Some("unavailable");
                 return;
             };
+            self.samples += 1;
             self.sent = sent;
             self.resent = resent;
             self.uncalibrated |= summary.retransmitted_fraction().is_none();
@@ -160,7 +222,13 @@ impl Sender {
     }
 
     fn finish(self, report: &mut Report) {
+        report.breakdown.tcp_connections = self.connections;
+        report.breakdown.tcp_samples = self.samples;
         if let Some(reason) = self.reason {
+            if self.samples > 0 {
+                report.breakdown.sampled_sent_bytes = Some(self.sent);
+                report.breakdown.sampled_retransmitted_bytes = Some(self.resent);
+            }
             report.retransmission_reason = Some(reason);
         } else if self.sent == 0 {
             report.retransmission_reason = Some("noSample");

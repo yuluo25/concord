@@ -156,23 +156,42 @@ requests together, from 1000 to 120000 ms. Send `$/cancel` with the request id t
 
 Supply HTTP(S) URLs without credentials, query or fragment for both targets. No redirects are followed. The server
 must answer `GET /__down?bytes=N` below that base with exactly N uncompressed bytes and accept `POST /__up`
-with an octet stream. Each request uses a fresh outbound stream. The optional `serviceUrl` gets a separate HEAD
+with an octet stream. All requests use the pinned leaf. The optional `serviceUrl` gets a separate HEAD
 request and reports its HTTP status, including refusals. Explicit `v4` and `v6` choose the target address through
 the core resolver, retaining the original Host and TLS name. The proxy's first hop can use a different family.
 With `auto` the response keeps `auto` when the actual destination family is mixed or unknown.
 
-Both modes start with five zero-byte GETs. `latencyMs` is the median complete request time including connection
-setup and `jitterMs` is the nearest-rank p90 minus the median with at least three samples.
-`quick` sends no test payload. In `deep`, `maxBytes` from 64 KiB through 64 MiB is split across three upload and
-download pairs. The median rates in `uploadBps` and `downloadBps` use payload bytes per second from the HTTP
-request through its response, excluding connect and TLS setup. A direction measured for less than one second
-makes the sample short. Only complete 2xx transfers count toward rates and confirmed bytes. `usedBytes` also
-charges partial payload written or consumed within the budget. Wire traffic includes control messages, headers,
-buffered data, encryption and retransmissions in addition to that budget. A missing local TCP sender
-retransmission fraction carries a reason. A measured fraction covers the local sending leg only.
-`entryFamily` is present only for a consistent, observed TCP peer family. `uploadMs` and `downloadMs` total the
-times of completed transfers in each direction. An intermittent connect failure or 5xx keeps the other quick
-checks running. A failed check prevents the payload phase. Always read `samples` against actual `attempts`.
+The quick pass makes up to five zero-byte GETs on fresh streams. The deep pass uses ten so nearest-rank p90
+can differ from the slowest observation. `latencyMs` is the median complete request time including setup.
+`jitterMs` is p90 minus that median for three or more successes. `breakdown.slowestMs` is the maximum.
+Read `samples` against actual `attempts`. One check has at most five seconds. Deep checks share a third of the
+remaining time, allowing at least one full check within the call deadline. A timeout, failed connection or
+5xx leaves room for further checks. An explicit refusal, protocol or TLS error ends the checks. There is no
+test payload in quick mode or without a successful check.
+
+In deep mode a persistent HTTP/1.1 stream from a successful check can serve five further zero-byte GETs.
+`breakdown.reused.medianMs` excludes setup. `idleJitterMs` averages absolute differences between consecutive
+successes in order. After the first payload write or partial download, one GET can start on this stream
+while a transfer is pending. `duringUpload` and `duringDownload` report these times separately. An answer
+can arrive after the transfer. A closed stream or a transfer that finishes before a GET can start yields
+no such sample. There is no redial for a missing reused sample. Each phase has `attempts`, `samples` and
+an optional `error`. Missing optional timings do not invalidate a completed transfer.
+
+In deep mode `maxBytes` from 64 KiB through 64 MiB funds three upload and download pairs on fresh streams.
+The two directions split the budget and each uses increasing sizes in proportion to 1, 2 and 3. Each transfer
+gets a share of the remaining time. Timeouts and 5xx responses leave the other rounds available, including
+the other direction. An explicit refusal ends that direction, and a 429 ends testing. Read `breakdown.upload`
+and `breakdown.download` for actual counts. The median rates in `uploadBps` and `downloadBps` use payload
+bytes per second from the HTTP request through its response, excluding connect and TLS setup. A direction
+with completed transfers totaling less than one second makes the sample short. Only complete 2xx transfers
+count toward rates, `uploadMs`, `downloadMs` and confirmed bytes. `usedBytes` also charges partial payload
+written or consumed within the budget. Wire traffic includes control messages, headers, buffered data,
+encryption and retransmissions in addition to that budget.
+
+`entryFamily` is present only for a consistent observed TCP peer family. `breakdown.tcpSamples` counts usable
+pairs out of `tcpConnections` opened, counting a reused stream once and excluding the optional service. With
+partial coverage, only `breakdown.sampledSentBytes` and `sampledRetransmittedBytes` give the covered subtotal.
+A missing retransmission fraction carries a reason. A measured fraction covers only the local sending leg.
 
 The core refuses groups, non-forwarding actions and nodes routed through a separate policy or dialer.
 Use an upload endpoint only after it has agreed to the protocol and the user has authorized the transfer.

@@ -10,17 +10,17 @@ use bytes::Bytes;
 use concord_common::{Address, BoxStream, IpVersion};
 use concord_download::http::Target;
 use concord_tls::{TlsConnector, TlsOptions, TrustStore};
-use concord_tunnel::quality::ProbePath;
+use concord_tunnel::quality::{ProbePath, ProbeSample};
 use http::{Method, Request, Response, header};
 use http_body_util::BodyExt;
 use hyper::body::{Body, Frame, Incoming, SizeHint};
 use hyper::client::conn::http1;
 use hyper_util::rt::TokioIo;
 use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
-use tokio::time::Instant;
+use tokio::time::{Instant, timeout_at};
 use url::{Position, Url};
 
-use super::{Fault, Measurements};
+use super::Fault;
 
 const RECORD_BYTES: usize = 16 * 1024;
 
@@ -80,9 +80,11 @@ impl Endpoint {
             .method(method)
             .uri(uri)
             .header(header::HOST, &self.authority)
-            .header(header::CONNECTION, "close")
             .header(header::ACCEPT_ENCODING, "identity")
             .header(header::CACHE_CONTROL, "no-cache");
+        if !matches!(op, Operation::Latency) {
+            builder = builder.header(header::CONNECTION, "close");
+        }
         let size = if let Operation::Upload(n) = op {
             builder = builder
                 .header(header::CONTENT_TYPE, "application/octet-stream")
@@ -115,7 +117,20 @@ pub(super) struct Destination<'a> {
     path: &'a ProbePath,
 }
 
-impl Destination<'_> {
+pub(super) struct Client {
+    pub trust: Arc<TrustStore>,
+    pub used: Arc<AtomicU64>,
+    pub sockets: Vec<ProbeSample>,
+}
+
+pub(super) struct Connection<'a> {
+    endpoint: &'a Endpoint,
+    sender: http1::SendRequest<Payload>,
+    driver: Pin<Box<http1::Connection<TokioIo<UploadMeter>, Payload>>>,
+    pub reusable: bool,
+}
+
+impl<'a> Destination<'a> {
     async fn handshake(
         &self,
         stream: BoxStream,
@@ -143,11 +158,19 @@ impl Destination<'_> {
     pub(super) async fn send(
         &self,
         op: Operation,
-        trust: &Arc<TrustStore>,
-        used: &Arc<AtomicU64>,
-        measurements: &mut Measurements,
-    ) -> Result<Answer, Fault> {
-        let request = self.endpoint.build(op)?;
+        client: &mut Client,
+        end: Instant,
+    ) -> Result<(Answer, Option<Connection<'a>>), Fault> {
+        timeout_at(end, self.fresh(op, client))
+            .await
+            .unwrap_or(Err(Fault::Timeout))
+    }
+
+    async fn fresh(
+        &self,
+        op: Operation,
+        client: &mut Client,
+    ) -> Result<(Answer, Option<Connection<'a>>), Fault> {
         let start = Instant::now();
         let (stream, sample) = self
             .path
@@ -158,48 +181,77 @@ impl Destination<'_> {
                 io::ErrorKind::NotFound => Fault::Route,
                 _ => Fault::Connect,
             })?;
-        // A failed exchange or the outer deadline still has a socket reading.
-        let _reading = (!matches!(op, Operation::Service)).then(|| measurements.connected(sample));
-        let stream = self.handshake(stream, trust).await?;
-        let before = used.load(Ordering::Relaxed);
+        if !matches!(op, Operation::Service) {
+            client.sockets.push(sample);
+        }
         let io = UploadMeter {
-            stream,
+            stream: self.handshake(stream, &client.trust).await?,
             delimiter: 0,
-            uploaded: matches!(op, Operation::Upload(_)).then(|| used.clone()),
+            uploaded: matches!(op, Operation::Upload(_)).then(|| client.used.clone()),
         };
-        let (mut sender, driver) = http1::handshake(TokioIo::new(io))
+        let (sender, driver) = http1::handshake(TokioIo::new(io))
             .await
             .map_err(|_| Fault::Http)?;
+        let mut connection = Connection {
+            endpoint: self.endpoint,
+            sender,
+            driver: Box::pin(driver),
+            reusable: false,
+        };
+        let answer = connection.request(op, &client.used, start).await?;
+        Ok((answer, connection.reusable.then_some(connection)))
+    }
+}
+
+impl Connection<'_> {
+    pub(super) async fn ping(&mut self) -> Result<Answer, Fault> {
+        self.request(Operation::Latency, &AtomicU64::new(0), Instant::now())
+            .await
+    }
+
+    async fn request(
+        &mut self,
+        op: Operation,
+        used: &AtomicU64,
+        start: Instant,
+    ) -> Result<Answer, Fault> {
+        self.reusable = false;
+        let request = self.endpoint.build(op)?;
+        let before = used.load(Ordering::Relaxed);
         let sending = Instant::now();
         let mut receive = pin!(async {
-            let response = sender
-                .send_request(request)
-                .await
-                .map_err(|_| Fault::Http)?;
+            self.sender.ready().await.map_err(|_| Fault::Connect)?;
+            let response = self.sender.send_request(request).await.map_err(|err| {
+                if err.is_closed() || err.is_incomplete_message() {
+                    Fault::Connect
+                } else {
+                    Fault::Http
+                }
+            })?;
             let status = response.status();
-            if matches!(op, Operation::Service)
-                || (matches!(op, Operation::Latency) && status.is_server_error())
-            {
-                return Ok(status.as_u16());
+            if matches!(op, Operation::Service) || !status.is_success() {
+                return Ok((status.as_u16(), false));
             }
-            if !status.is_success() {
-                return Err(Fault::Status);
-            }
+            let mut keep = false;
             match op {
                 Operation::Upload(n) if used.load(Ordering::Relaxed) - before != u64::from(n) => {
                     return Err(Fault::Incomplete);
                 }
                 Operation::Download(n) => download(response, n, used).await?,
-                Operation::Latency => download(response, 0, used).await?,
+                Operation::Latency => {
+                    keep = persistent(&response);
+                    download(response, 0, used).await?;
+                }
                 _ => {}
             }
-            Ok(status.as_u16())
+            Ok((status.as_u16(), keep))
         });
-        // Drive HTTP inside the RPC future. Dropping it must also drop an in-flight upload.
-        let status = tokio::select! {
-            response = &mut receive => response,
-            _ = driver => receive.await,
-        }?;
+        // Keep both drivers inside the RPC so cancellation also closes a stalled transfer.
+        let (status, keep) = tokio::select! {
+            response = &mut receive => response?,
+            _ = &mut self.driver => (receive.await?.0, false),
+        };
+        self.reusable = keep;
         let end = Instant::now();
         Ok(Answer {
             elapsed: end - start,
@@ -207,6 +259,20 @@ impl Destination<'_> {
             status,
         })
     }
+}
+
+fn persistent(response: &Response<Incoming>) -> bool {
+    response.version() == http::Version::HTTP_11
+        && !response
+            .headers()
+            .get_all(header::CONNECTION)
+            .iter()
+            .any(|value| {
+                value
+                    .as_bytes()
+                    .split(|byte| *byte == b',')
+                    .any(|token| token.trim_ascii().eq_ignore_ascii_case(b"close"))
+            })
 }
 
 async fn download(response: Response<Incoming>, size: u32, used: &AtomicU64) -> Result<(), Fault> {

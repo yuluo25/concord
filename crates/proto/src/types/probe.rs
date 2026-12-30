@@ -32,7 +32,38 @@ dto! {
         pub service_url: Option<String>,
     }
 
+    pub struct SpeedPhase {
+        pub attempts: u32,
+        pub samples: u32,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        pub error: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        pub median_ms: Option<f64>,
+    }
+
+    pub struct SpeedBreakdown {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        pub request_error: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        pub slowest_ms: Option<f64>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        pub idle_jitter_ms: Option<f64>,
+        pub reused: SpeedPhase,
+        pub during_upload: SpeedPhase,
+        pub during_download: SpeedPhase,
+        pub upload: SpeedPhase,
+        pub download: SpeedPhase,
+        pub tcp_connections: u32,
+        pub tcp_samples: u32,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        pub sampled_sent_bytes: Option<u64>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        pub sampled_retransmitted_bytes: Option<u64>,
+    }
+
     pub struct SpeedResult {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        pub breakdown: Option<SpeedBreakdown>,
         pub elapsed_ms: u64,
         pub attempts: u32,
         pub samples: u32,

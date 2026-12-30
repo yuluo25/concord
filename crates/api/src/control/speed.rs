@@ -1,7 +1,9 @@
 use concord_common::IpVersion;
-use concord_engine::probe::speed::Request;
+use concord_engine::probe::speed::{Breakdown, Phase, Request};
 use concord_proto::ApiError;
-use concord_proto::types::{SpeedFamily, SpeedMode, SpeedParams, SpeedResult};
+use concord_proto::types::{
+    SpeedBreakdown, SpeedFamily, SpeedMode, SpeedParams, SpeedPhase, SpeedResult,
+};
 
 use super::Control;
 
@@ -24,6 +26,7 @@ impl Control {
         .map_err(|invalid| ApiError::invalid_field(invalid.0, "invalid speed probe setting"))?;
         let report = self.engine.probe_speed(request).await;
         Ok(SpeedResult {
+            breakdown: Some(breakdown(report.breakdown)),
             elapsed_ms: report.elapsed_ms,
             attempts: report.attempts,
             samples: report.samples,
@@ -51,6 +54,29 @@ impl Control {
             service_error: report.service_error.map(|e| e.to_string()),
             error: report.error.map(|e| e.to_string()),
         })
+    }
+}
+
+fn breakdown(data: Breakdown) -> SpeedBreakdown {
+    let phase = |step: Phase| SpeedPhase {
+        attempts: step.attempts,
+        samples: step.samples,
+        error: step.error.map(|e| e.to_string()),
+        median_ms: step.median_ms,
+    };
+    SpeedBreakdown {
+        request_error: data.request_error.map(|e| e.to_string()),
+        slowest_ms: data.slowest_ms,
+        idle_jitter_ms: data.idle_jitter_ms,
+        reused: phase(data.reused),
+        during_upload: phase(data.during_upload),
+        during_download: phase(data.during_download),
+        upload: phase(data.upload),
+        download: phase(data.download),
+        tcp_connections: data.tcp_connections,
+        tcp_samples: data.tcp_samples,
+        sampled_sent_bytes: data.sampled_sent_bytes,
+        sampled_retransmitted_bytes: data.sampled_retransmitted_bytes,
     }
 }
 
